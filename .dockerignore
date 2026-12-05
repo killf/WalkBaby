@@ -1,0 +1,22 @@
+# Keep the build context small and the image layers stable.
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.ruff_cache
+
+# Local run artifacts
+logs
+output
+runs
+wandb
+*.onnx
+
+# Docs and editor state
+docs
+.idea
+.vscode

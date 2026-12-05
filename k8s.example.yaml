@@ -1,0 +1,24 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: walkbaby-train
+  namespace: walkbaby
+  labels:
+    app.kubernetes.io/name: walkbaby
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      containers:
+        - name: trainer
+          image: walkbaby:latest
+          args: ["train", "WalkBaby-PickCube-ArmOnly", "--env.scene.num-envs", "4096", "--agent.logger", "wandb"]
+          env:
+            - name: WANDB_API_KEY
+              value: ""
+          resources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+              ephemeral-storage: 20Gi
+              nvidia.com/gpu: "1"

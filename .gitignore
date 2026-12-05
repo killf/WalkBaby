@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MuJoCo writes this log into the working directory whenever the model has warnings
+MUJOCO_LOG.TXT
+
+# Training output: run directories, checkpoints, exported policies and wandb runs
+logs/
+wandb/
+*.onnx
+
+# Local Job manifest (namespace, image, PVC, node affinity); k8s.example.yaml is committed.
+/k8s.yaml
