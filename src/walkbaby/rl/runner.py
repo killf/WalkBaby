@@ -16,27 +16,25 @@ import torch
 
 from walkbaby.rl import ppo
 from walkbaby.rl.policy import Actor, Critic
-from walkbaby.tasks.pick_cube import PickCubeEnv
+from walkbaby.tasks.base import TaskEnv
 
 EXPERIMENT_NAME = "walkbaby_pick_cube"
 
 
 @dataclass
 class TrainCfg:
-    num_envs: int = 256
     max_iterations: int = 3000
     seed: int = 0
     device: str = "cuda"
     log_dir: Path = Path("logs")
     save_interval: int = 100
-    num_threads: int = 0
     ppo: ppo.PpoCfg = field(default_factory=ppo.PpoCfg)
 
 
 class Runner:
     """Owns the environment, the networks and the optimizer."""
 
-    def __init__(self, env: PickCubeEnv, cfg: TrainCfg):
+    def __init__(self, env: TaskEnv, cfg: TrainCfg):
         self.env = env
         self.cfg = cfg
         self.device = torch.device(cfg.device)
@@ -63,28 +61,29 @@ class Runner:
 
     @torch.no_grad()
     def _act(self, obs: dict[str, np.ndarray]) -> tuple[np.ndarray, torch.Tensor, torch.Tensor]:
-        state = self._to_device(obs["actor"])
-        critic_state = self._to_device(obs["critic"])
-        image = self._to_device(obs["camera"])
+        """One action, its log-probability and the state value."""
+        state = self._to_device(obs["actor"]).unsqueeze(0)
+        critic_state = self._to_device(obs["critic"]).unsqueeze(0)
+        image = self._to_device(obs["camera"]).unsqueeze(0)
         distribution = self.actor.distribution(state, image)
         action = distribution.sample()
         logprob = distribution.log_prob(action).sum(dim=-1)
         value = self.critic(critic_state, image)
-        return action.cpu().numpy(), logprob.cpu(), value.cpu()
+        return action.squeeze(0).cpu().numpy(), logprob.squeeze(), value.squeeze()
 
     @torch.no_grad()
     def _value(self, obs: dict[str, np.ndarray]) -> torch.Tensor:
         return self.critic(
-            self._to_device(obs["critic"]), self._to_device(obs["camera"])
-        ).cpu()
+            self._to_device(obs["critic"]).unsqueeze(0),
+            self._to_device(obs["camera"]).unsqueeze(0),
+        ).squeeze()
 
     def collect(self) -> tuple[ppo.RolloutBuffer, dict[str, float]]:
-        """One rollout of ``num_steps_per_env`` steps, plus the episode statistics."""
-        steps = self.cfg.ppo.num_steps_per_env
+        """One rollout of ``num_steps`` steps, plus the episode statistics."""
+        steps = self.cfg.ppo.num_steps
         dims = self.env.state_dims
         buffer = ppo.RolloutBuffer(
             steps,
-            self.env.num_envs,
             dims["actor"],
             dims["critic"],
             self.env.action_dim,
@@ -92,8 +91,8 @@ class Runner:
         )
 
         obs = self.env.reset() if self._obs is None else self._obs
-        episode_reward = np.zeros(self.env.num_envs)
-        episode_length = np.zeros(self.env.num_envs)
+        episode_reward = 0.0
+        episode_length = 0
         finished_rewards: list[float] = []
         finished_lengths: list[float] = []
         term_sums: dict[str, float] = {}
@@ -108,31 +107,31 @@ class Runner:
             action, logprob, value = self._act(obs)
             obs, rewards, terminated, truncated, step_causes = self.env.step(action)
             total = sum(rewards.values())
-            done = terminated | truncated
+            done = terminated or truncated
 
             buffer.actions[step] = torch.as_tensor(action)
             buffer.logprobs[step] = logprob
             buffer.values[step] = value
             buffer.rewards[step] = torch.as_tensor(total)
-            buffer.dones[step] = torch.as_tensor(done.astype(np.float32))
+            buffer.dones[step] = torch.as_tensor(float(done))
 
             episode_reward += total
             episode_length += 1
-            for name, values in rewards.items():
-                term_sums[name] = term_sums.get(name, 0.0) + float(values.mean())
+            for name, term in rewards.items():
+                term_sums[name] = term_sums.get(name, 0.0) + term
             for name, condition in step_causes.items():
-                causes[name] = causes.get(name, 0) + int(condition.sum())
-            if done.any():
-                finished_rewards.extend(episode_reward[done].tolist())
-                finished_lengths.extend(episode_length[done].tolist())
-                episode_reward[done] = 0.0
-                episode_length[done] = 0.0
+                causes[name] = causes.get(name, 0) + int(condition)
+            if done:
+                finished_rewards.append(episode_reward)
+                finished_lengths.append(episode_length)
+                episode_reward = 0.0
+                episode_length = 0
 
         self._obs = obs
         # The normalizers are part of the policy, so they learn from the same
         # rollout the update uses.
-        self.actor.trunk.normalizer.update(buffer.actor_state.reshape(-1, buffer.actor_state.shape[-1]))
-        self.critic.trunk.normalizer.update(buffer.critic_state.reshape(-1, buffer.critic_state.shape[-1]))
+        self.actor.trunk.normalizer.update(buffer.actor_state)
+        self.critic.trunk.normalizer.update(buffer.critic_state)
         buffer.compute_returns(self._value(obs), self.cfg.ppo.gamma, self.cfg.ppo.lam)
 
         stats = {f"reward/{name}": total / steps for name, total in term_sums.items()}

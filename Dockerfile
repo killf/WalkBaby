@@ -9,7 +9,7 @@
 #   docker run --rm --gpus '"device=0"' \
 #     -v "$PWD/logs:/app/logs" \
 #     walkbaby:latest train WalkBaby-PickCube-ArmOnly \
-#       --num-envs 1024 --max-iterations 3000
+#       --max-iterations 3000 --num-steps 512
 #
 # Host requirements:
 #   - NVIDIA driver >= 525 (CUDA 12.x); 570+ recommended.

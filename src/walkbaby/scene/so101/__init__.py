@@ -1,9 +1,12 @@
-"""SO-101 arm: MJCF path, joint and geom name patterns, HOME pose.
+"""The SO-101 arm.
 
 The model is MuJoCo Menagerie's ``robotstudio_so101`` (Apache-2.0), vendored
-unchanged under ``so101/``. Its joint and actuator names are identical to
-LeRobot's ``so101_follower``, so no name translation is needed on deployment.
+unchanged in this directory together with its LICENSE. Its joint and actuator
+names are identical to LeRobot's ``so101_follower``, so no name translation is
+needed on deployment.
 
+Everything the task code needs to address the arm is here: the element names,
+the HOME pose and the joint and geom patterns. Nothing is addressed by index.
 The arm is attached to the scene with the prefix ``robot/``, so every element
 below is addressed as ``robot/<name>`` in the compiled model.
 """
@@ -13,9 +16,7 @@ from pathlib import Path
 
 import mujoco
 
-from .workspace import TABLE_HEIGHT
-
-SO101_XML: Path = Path(__file__).parent / "so101" / "so101.xml"
+SO101_XML: Path = Path(__file__).parent / "so101.xml"
 assert SO101_XML.exists(), f"missing SO-101 model: {SO101_XML}"
 
 ENTITY_PREFIX = "robot"
@@ -74,10 +75,6 @@ HOME_JOINT_POS: dict[str, float] = {
     "gripper": GRIPPER_MID,
 }
 
-# The arm is bolted to the table surface, which sits TABLE_HEIGHT above the
-# floor (see workspace.py).
-ARM_BASE_POS = (0.0, 0.0, TABLE_HEIGHT)
-
 ##
 # Actuators. The model already declares one STS3215 position servo per joint
 # (kp=998.22, kv=2.731, forcerange +-2.94 N*m, frictionloss=0.052, armature=0.028).
@@ -92,6 +89,7 @@ ARM_BASE_POS = (0.0, 0.0, TABLE_HEIGHT)
 
 
 def get_spec() -> mujoco.MjSpec:
+    """The arm's own spec, as it is vendored."""
     return mujoco.MjSpec.from_file(str(SO101_XML))
 
 

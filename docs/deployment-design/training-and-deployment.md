@@ -10,10 +10,10 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 | Item | Fact | Consequence |
 | --- | --- | --- |
-| Training stack | Plain MuJoCo (`mujoco.batch`) + PyTorch; PPO is implemented in this repository | No GPU physics backend is needed, and no training framework is pinned |
+| Training stack | Plain MuJoCo (one simulation per environment) + PyTorch; PPO is implemented in this repository | No GPU physics backend is needed, and no training framework is pinned |
 | Development machine | Windows, Python 3.12, uv, AMD Radeon 8060S (gfx1151) | Trains locally: physics on the CPU, the policy network on the AMD GPU through ROCm torch |
-| Local throughput | **[confirmed]** 256 environments at 62 ms per policy step ≈ 4,100 env-frames/s, rendering included | The environment is no longer the bottleneck; the network update is |
-| Network update | **[confirmed]** One PPO update at 256 envs × 24 steps takes ≈ 24 s with the pooled encoder, ≈ 62 s without | MIOpen's dense-convolution backward pass is pathologically slow on gfx1151; see [Task Design §4](../task-design/pick-cube.md) |
+| Local throughput | **[open]** The batch physics is gone: there is one environment, and the rollout's batch axis is time (`--num-steps`, default 512). The throughput has to be re-measured | The wall-clock cost of a rollout is now dominated by the per-step simulation and rendering, not by the batch size |
+| Network update | **[open]** The update cost was measured on the batched stack; it has to be re-measured on the single environment | MIOpen's dense-convolution backward pass is pathologically slow on gfx1151; see [Task Design §4](../task-design/pick-cube.md) |
 | Rendering | `MUJOCO_GL=glfw` on Windows (the only backend the wheels ship there), `egl` or `osmesa` on Linux | The camera observation needs a GL context; `render=False` skips it for CPU-only tests |
 | NVIDIA machines | The `cuda` extra installs the cu128 torch build | Cluster training works the same way; nothing in the task code is vendor-specific |
 
@@ -27,8 +27,8 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 | Package | Version | Note |
 | --- | --- | --- |
-| `mujoco` | ≥ 4.0.1 (4.1.0 installed) | `mujoco.batch` runs the parallel environments |
-| `numpy` | ≥ 2.0.0 | Every MDP function and the whole environment step are NumPy |
+| `mujoco` | ≥ 4.0.1 (4.1.0 installed) | One simulation per environment, stepped at 30 Hz |
+| `numpy` | ≥ 2.0.0 | The environment step, the observations and the scene textures are NumPy |
 | `torch` | 2.14.0+rocm10.2.0 (`rocm`), cu128 build (`cuda`) | From the AMD ROCm index for gfx1151, resp. the PyTorch cu128 index |
 | `onnx` | ≥ 1.16.0 | Optional `export` extra, needed only to write a policy file |
 | Python | ≥ 3.12, < 3.13 | |
@@ -77,7 +77,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 
 | Item | Value | Reason |
 | --- | --- | --- |
-| Args | `train WalkBaby-PickCube-ArmOnly --num-envs 1024` | The CLI flags of §5 |
+| Args | `train WalkBaby-PickCube-ArmOnly --max-iterations 3000` | The CLI flags of §5 |
 | GPU | `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values |
 | Resources | 4 CPU / 8Gi / 20Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
 | Logs | A `walkbaby-logs` PVC mounted at `/app/logs` | Checkpoints and `progress.csv` survive the pod |
@@ -94,8 +94,8 @@ The manifest is the single source of truth; there is no submit script and no tem
 | `uv sync --extra rocm --extra export` | Adds `onnx` for the export step |
 | `uv run --extra rocm list-envs` | Print the registered task ids |
 | `uv run --extra rocm --with pytest pytest tests/` | CPU invariants: task, model, scene assembly |
-| `uv run --extra rocm train <TASK> --num-envs 64 --max-iterations 5 --num-steps-per-env 8` | Smoke test: shapes, NaN, reward terms computable |
-| `uv run --extra rocm train <TASK> --num-envs 256` | Full training |
+| `uv run --extra rocm train <TASK> --max-iterations 5 --num-steps 8` | Smoke test: shapes, NaN, reward terms computable |
+| `uv run --extra rocm train <TASK>` | Full training |
 | `uv run --extra rocm train <TASK> --checkpoint model_XXXX.pt --resume` | Resume from a checkpoint |
 | `uv run --extra rocm play <TASK> --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` | Replay a trained policy and write the wrist frames as PNGs |
 | `uv run --extra rocm --extra export train <TASK> --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` | Export the actor of a checkpoint to ONNX, normalizer baked in |
@@ -156,7 +156,7 @@ The arm's zero pose and direction come from the real kit's calibration file; the
 | --- | --- |
 | Smoke test fails | Do not launch a long run; fix the configuration first |
 | Training produces NaN | The `nan` termination catches it and the cause is counted in `progress.csv`; resume from the previous checkpoint |
-| A penalty term goes positive | The reward sign convention is broken ([Task Design §2.5](../task-design/pick-cube.md)); stop and fix `mdp.py`, do not tune weights |
+| A penalty term goes positive | The reward sign convention is broken ([Task Design §2.5](../task-design/pick-cube.md)); stop and fix the task's reward methods, do not tune weights |
 | A run "fails" | Evaluate the actual checkpoint with `play` and look at the frames before changing rewards |
 | Export | Explicit, with `--export-onnx`; never hand-convert a checkpoint, because the normalizer would be lost and the deployed observations would go unnormalized |
 | Image build fails on the cluster | Compare the cluster's driver version against the image's CUDA base before changing the base image |

@@ -1,15 +1,15 @@
 # AGENTS.md
 
 RL training environments for WalkBaby — the LeKiwi mobile manipulator and its
-SO-101 follower arm — on plain [MuJoCo](https://mujoco.org) and PyTorch. Physics
-is `mujoco.batch` (MuJoCo's own thread pool), PPO is implemented here, and the
-policies are trained at 30 Hz, exported to ONNX and deployed through LeRobot's
-`so101_follower` / `lekiwi` drivers. Sim2real transfer is the whole point: every
-convention below exists because breaking it produces a policy that works in the
-viewer and fails on hardware.
+SO-101 follower arm — on plain [MuJoCo](https://mujoco.org) and PyTorch. One
+environment at a time: the physics is one MuJoCo simulation, PPO is implemented
+here, and the policies are trained at 30 Hz, exported to ONNX and deployed
+through LeRobot's `so101_follower` / `lekiwi` drivers. Sim2real transfer is the
+whole point: every convention below exists because breaking it produces a
+policy that works in the viewer and fails on hardware.
 
 The first task is `WalkBaby-PickCube-ArmOnly`: pick a 30 mm target cube off the
-table and drop it into the box beside it, among green, blue and yellow
+table and drop it into the bin beside it, among green, blue and yellow
 distractors. The target is identified by **colour**, so a state-only policy
 cannot solve it — the camera is load-bearing, not decoration.
 
@@ -21,14 +21,15 @@ uv sync --extra rocm        # AMD ROCm build: GPU runs the policy, physics stays
 uv sync --extra rocm --extra export    # adds onnx, needed only to export a policy
 uv run --extra rocm list-envs
 uv run --extra rocm --with pytest pytest tests/          # CPU invariants, no GPU needed
-uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 64 --max-iterations 5 --num-steps-per-env 8   # SMOKE TEST — always run first
-uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 256
+uv run --extra rocm train WalkBaby-PickCube-ArmOnly --max-iterations 5 --num-steps 8   # SMOKE TEST — always run first
+uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-steps 512
 uv run --extra rocm play WalkBaby-PickCube-ArmOnly --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt
 uv run --extra rocm train WalkBaby-PickCube-ArmOnly --checkpoint model_XXXX.pt --resume
 ```
 
-A 5-iteration smoke test at 64 envs catches ~95 % of config errors in under a
-minute. Never launch a long run without one.
+A 5-iteration smoke test catches ~95 % of config errors in under a minute. Never
+launch a long run without one. There is one environment, so a rollout's batch
+axis is time: `--num-steps` is how many policy steps one iteration collects.
 
 The accelerator is an extra because torch is published per hardware stack and
 the two stacks cannot be installed side by side. `uv.lock` carries both
@@ -41,31 +42,32 @@ one the wheels ship there), `egl` or `osmesa` on Linux.
 
 ## Repo map
 
-- `src/walkbaby/sim/scene.py` — assembles the scene with `MjSpec`, sets every
-  solver option explicitly and sorts the geoms into render buckets.
-- `src/walkbaby/sim/batch.py` — `SimBatch`, a thin wrapper over `mujoco.batch`
-  that resolves every element by name.
-- `src/walkbaby/sim/render.py` — tiled wrist-camera rendering with per-environment
-  bucket culling.
-- `src/walkbaby/tasks/mdp.py` — ALL custom MDP functions (observations, rewards,
-  terminations), plain NumPy so they can be tested without a simulation.
+- `src/walkbaby/scene/assemble.py` — assembles the scene with `MjSpec`, sets every
+  solver option explicitly, sorts the geoms into render buckets and owns the
+  scene's configuration (`SceneConfig`, `RandomizationConfig`).
+- `src/walkbaby/scene/render.py` — wrist-camera rendering with bucket culling.
+- `src/walkbaby/scene/so101/` — MuJoCo Menagerie `robotstudio_so101`, vendored
+  unchanged with its LICENSE; `__init__.py` holds the arm's names, HOME pose and
+  joint / geom / site patterns.
+- `src/walkbaby/scene/ground/` — the ground the whole scene stands on: ten
+  procedural styles in `textures.py`, the sizes and the material bindings in
+  `__init__.py`.
+- `src/walkbaby/scene/bin/` — the bin the cube goes into: four designs in
+  `designs.py`, the sizes and the switching in `__init__.py`.
+- `src/walkbaby/tasks/base.py` — `TaskEnv`, the base class every task derives
+  from: the model, the physics, the camera and the episode bookkeeping.
 - `src/walkbaby/tasks/pick_cube.py` — the task: tuned constants at the top, then
-  `PickCubeEnv` with its reset / step / observation / reward / termination code.
+  `PickCubeEnv` with its randomization, reset, step, observation, reward and
+  termination code. **The rewards live here**, next to the thing they reward.
 - `src/walkbaby/tasks/__init__.py` — task registry.
 - `src/walkbaby/rl/` — `normalizer.py` (running statistics), `vision.py`
   (spatial-softmax CNN), `policy.py` (actor and critic), `ppo.py` (rollout buffer
   and update), `runner.py` (training loop, CSV log, checkpoints), `export.py`
   (ONNX).
 - `src/walkbaby/cli/` — `train`, `play`, `list-envs`.
-- `src/walkbaby/robot/so101_constants.py` — arm names, HOME pose, joint / geom /
-  site patterns.
-- `src/walkbaby/robot/workspace.py` + `workspace.xml` — table, box, scene
-  cameras and the four cubes.
-- `src/walkbaby/robot/so101/` — MuJoCo Menagerie `robotstudio_so101`, vendored
-  unchanged with its LICENSE.
 - `tests/` — model-invariant and task-invariant tests (CPU, no GPU needed).
 
-Dependencies point one way: `tasks` → `sim` → `robot/*_constants` → `mujoco`.
+Dependencies point one way: `cli` → `rl` → `tasks` → `scene` → `mujoco`.
 Nothing in `src/walkbaby/` imports LeRobot; the ONNX file plus the
 observation/action contract are the only interface to the deployment side.
 
@@ -82,28 +84,48 @@ observation/action contract are the only interface to the deployment side.
   ceiling is 30 Hz, so training and deployment share one rate with no
   resampling. Changing it means retraining.
 - **`MjSpec.attach` resolves option conflicts in favour of the parent.** Every
-  solver option the task depends on is set explicitly in `scene.build_spec`;
+  solver option the task depends on is set explicitly in `scene/assemble.py`;
   leaving one out silently falls back to MuJoCo's default. `tests/` locks them.
 - **Obs normalization is ON** → the normalizer must be baked into the exported
   ONNX. In-sim play hides the bug (it applies the normalizer anyway), so never
   hand-convert a checkpoint.
 - **Policies are UNFILTERED** (no action low-pass in training). Don't add EMA
   filtering without a matched runtime flag and a transfer test.
-- **Domain randomization must not accumulate across resets.** Friction is
-  written through `SimBatch.expand`, which applies an absolute value before
-  every call, so it cannot drift; a custom DR function must restore-then-apply.
+- **Domain randomization must not accumulate across resets.** The environment
+  writes absolute values into the compiled model (friction, sizes, colours,
+  positions), so a second reset cannot drift; a new DR function must
+  restore-then-apply as well.
 - **The actor never sees the cube pose.** Only the critic gets it. If the actor
   gets it, the policy stops looking at the image and the colour disambiguation
   that makes the task real is silently lost. `tests/` asserts this.
-- **A reset writes state and calls `forward(ids)`.** `Batch.reset()` discards
-  whatever was written before it, so it is not part of the reset path.
+- **A reset writes the state and calls `mj_forward`.** The environment owns the
+  reset path: the scene's randomization is written into the model first, then
+  the state, then the forward pass.
+
+## The scene is a parameter
+
+The scene is described by `SceneConfig` and randomized by `RandomizationConfig`;
+the environment applies the randomization to the compiled model in place. The
+parameters that exist:
+
+| What | Where | How it is randomized |
+| --- | --- | --- |
+| Cube position, yaw | `CubeSpec.position`, `position_range`, `yaw_range` | every episode |
+| Cube size, colour | `CubeSpec.size`, `color` | size and hue per episode |
+| Bin position, size, colour, design | `BinSpec` | per episode; the design is switched by moving the unused designs out of the scene |
+| Ground style | `SceneConfig.ground_style` | one of the ten styles per episode |
+| Robot colour | `SceneConfig.robot_color` | hue per episode |
+
+Every design and every style is compiled into the model, so switching between
+them is a write, not a rebuild. A structural change that cannot be written
+that way (a new geom) means a new model, so keep the set of designs fixed.
 
 ## Penalty sign convention
 
-Every cost function in `mdp.py` returns **≤ 0** and takes a **POSITIVE** weight;
-every reward returns **≥ 0** and also takes a positive weight. There is no
-second convention to remember, and a sign error cannot double-negate into a
-reward for the violation.
+Every cost in the task returns **≤ 0** and takes a **POSITIVE** weight; every
+reward returns **≥ 0** and also takes a positive weight. There is no second
+convention to remember, and a sign error cannot double-negate into a reward for
+the violation.
 
 **The infallible check: on every run, every `reward/<penalty>` column in
 `logs/<experiment>/progress.csv` must be ≤ 0.** The weights live in

@@ -1,6 +1,6 @@
 # WalkBaby Project Structure
 
-WalkBaby is a reinforcement-learning training repository for the LeKiwi mobile manipulator and its SO-101 follower arm. Engineering conventions follow `microduck_rl`. The training stack is **plain MuJoCo + PyTorch**: physics is MuJoCo's own batched thread pool (`mujoco.batch`), PPO is implemented in this repository, and deployment goes through **LeRobot's** robot drivers.
+WalkBaby is a reinforcement-learning training repository for the LeKiwi mobile manipulator and its SO-101 follower arm. Engineering conventions follow `microduck_rl`. The training stack is **plain MuJoCo + PyTorch**: one MuJoCo simulation per environment, PPO is implemented in this repository, and deployment goes through **LeRobot's** robot drivers.
 
 The `arm_only` embodiment of the first task is implemented under `src/walkbaby/` and registered as `WalkBaby-PickCube-ArmOnly`. The `lekiwi` embodiment and the deployment bridge are designed here but not implemented yet.
 
@@ -17,7 +17,7 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 | Embodiments | `arm_only` (follower arm, base fixed on the table) is implemented. `lekiwi` (arm + three-wheel omni base) is designed, not implemented |
 | Task | Pick a 30 mm target cube off the table and place it into the box beside it, among coloured distractors |
 | Observation | Wrist-camera image plus joint state — the shape LeRobot's ecosystem expects |
-| Training | MuJoCo `batch` physics on the CPU, PyTorch PPO on the GPU, no other framework |
+| Training | One MuJoCo simulation per environment, physics on the CPU, PyTorch PPO on the GPU, no other framework |
 | Deployment | LeRobot `so101_follower` / `lekiwi` drivers, policy exported to ONNX |
 | Verification | Model/geometry invariants → local training → replay frames and success-rate statistics |
 
@@ -64,14 +64,20 @@ WalkBaby/
 │   ├── deployment-design/training-and-deployment.md
 │   └── pick-cube-policy-architecture.drawio
 ├── src/walkbaby/
-│   ├── sim/
-│   │   ├── scene.py                  # MjSpec assembly, solver options, render buckets
-│   │   ├── batch.py                  # SimBatch: name-resolved views over mujoco.batch
-│   │   └── render.py                 # tiled wrist-camera rendering with bucket culling
+│   ├── scene/
+│   │   ├── assemble.py              # MjSpec assembly, solver options, render buckets,
+│   │   │                            # SceneConfig and RandomizationConfig
+│   │   ├── render.py                # wrist-camera rendering with bucket culling
+│   │   ├── so101/                   # Menagerie SO-101: MJCF + STL + LICENSE (Apache-2.0),
+│   │   │                            # and the arm's names and HOME pose in __init__.py
+│   │   ├── ground/                  # the ground the scene stands on: ten styles,
+│   │   │                            # its size and its materials
+│   │   └── bin/                     # the bin the cube goes into: four designs,
+│   │                                # its size and its switching
 │   ├── tasks/
 │   │   ├── __init__.py               # task registry: task_ids(), make_env()
-│   │   ├── mdp.py                    # ALL custom MDP functions, plain NumPy
-│   │   └── pick_cube.py              # tuned constants + PickCubeEnv
+│   │   ├── base.py                   # TaskEnv: the base class every task derives from
+│   │   └── pick_cube.py              # tuned constants + PickCubeEnv (rewards included)
 │   ├── rl/
 │   │   ├── normalizer.py             # running observation statistics
 │   │   ├── vision.py                 # spatial-softmax CNN encoder
@@ -80,20 +86,16 @@ WalkBaby/
 │   │   ├── runner.py                 # training loop, CSV log, checkpoints
 │   │   └── export.py                 # ONNX export of the actor
 │   ├── cli/                          # train, play, list-envs
-│   ├── robot/
-│   │   ├── so101/                    # Menagerie SO-101: MJCF + STL + LICENSE (Apache-2.0)
-│   │   ├── so101_constants.py        # arm names, HOME pose, joint / geom / site patterns
-│   │   ├── workspace.py              # table, box, cubes: geometry constants and specs
-│   │   └── workspace.xml             # the table, the box and the scene cameras
 └── tests/                            # CPU invariants: task, model, scene assembly
 ```
 
 ## 3. Module layering and dependency direction
 
-Dependencies point one way: `cli` → `rl` → `tasks` → `sim` → `robot/*_constants` → `mujoco`.
+Dependencies point one way: `cli` → `rl` → `tasks` → `scene` → `mujoco`.
 
-- `mdp.py` is plain NumPy and imports nothing from `sim`, so every reward and termination can be tested without a simulation.
-- `tests/` depends on `tasks`, `sim` and `robot` only, and needs no GPU.
+- `scene/` owns the model: `assemble.py` builds it from a `SceneConfig`, `render.py` draws the wrist camera, and each scene part (`so101/`, `ground/`, `bin/`) carries its own parameters.
+- `tasks/` owns the MDP: `TaskEnv` is the base class every task derives from, and `PickCubeEnv` holds its own rewards, terminations and randomization as methods — there is no separate reward module, so a reward cannot drift away from the task that uses it.
+- `tests/` depends on `tasks` and `scene` only, and needs no GPU.
 - Nothing in `src/walkbaby/` imports LeRobot. The ONNX file and the observation/action contract are the only interface to the deployment side.
 
 ## 4. Shared versus per-embodiment differences
@@ -131,6 +133,8 @@ No second variable is introduced for a concern an existing one already covers. S
 - Every solver option is set explicitly, since `MjSpec.attach` keeps the parent's.
 - Joints and actuators are addressed by name; the arm's visual geoms are spread over the render buckets so culling can work.
 - Joint limits, the HOME pose and the fingertip clearance of the arm model.
+- All ten ground styles and all four bin designs are compiled in and can be switched in place, and the ground is large enough for the whole scene.
+- The cube size, the bin size and the robot colour reach the compiled model.
 
 ### 5.3 Invariants
 
@@ -147,8 +151,8 @@ One thread links entry point, data and result:
 
 1. `uv sync --extra rocm` creates the environment (or `--extra cuda` on an NVIDIA machine).
 2. `uv run --extra rocm --with pytest pytest tests/` passes the CPU invariants.
-3. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 64 --max-iterations 5 --num-steps-per-env 8` smoke-tests shapes, NaN and reward signs locally.
-4. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 256` trains; metrics land in `logs/walkbaby_pick_cube/progress.csv`, checkpoints next to it.
+3. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly --max-iterations 5 --num-steps 8` smoke-tests shapes, NaN and reward signs locally.
+4. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly` trains; metrics land in `logs/walkbaby_pick_cube/progress.csv`, checkpoints next to it.
 5. `uv run --extra rocm play WalkBaby-PickCube-ArmOnly --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` replays the policy and writes the wrist frames as PNGs.
 6. `uv run --extra rocm --extra export train WalkBaby-PickCube-ArmOnly --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` writes the deployment artifact with the normalizer baked in.
 7. Cluster training on a GPU node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit namespace, image and scheduling, then `kubectl apply -f k8s.yaml`.

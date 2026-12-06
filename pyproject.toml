@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  # Physics (mujoco.batch runs the parallel environments) and arrays. The
+  # Physics (one MuJoCo simulation per environment) and arrays. The
   # training stack is PyTorch, which is an extra because its wheels are
   # published per hardware stack.
   "mujoco>=4.1.0",

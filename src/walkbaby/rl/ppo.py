@@ -3,6 +3,9 @@
 The buffer lives on the CPU and each minibatch is moved to the accelerator, so
 the memory cost does not scale with the GPU and only the images are actually
 transferred.
+
+One environment means the rollout's batch axis is time: a rollout of ``num_steps``
+steps holds ``num_steps`` samples.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from walkbaby.rl.policy import Actor, Critic
 
 @dataclass
 class PpoCfg:
-    num_steps_per_env: int = 24
+    num_steps: int = 512
     num_learning_epochs: int = 5
     num_mini_batches: int = 4
     learning_rate: float = 1.0e-3
@@ -32,35 +35,30 @@ class PpoCfg:
 
 
 class RolloutBuffer:
-    """One iteration of experience, ``(steps, envs, ...)``, held on the CPU."""
+    """One iteration of experience, ``(steps, ...)``, held on the CPU."""
 
     def __init__(
         self,
         steps: int,
-        envs: int,
         actor_dim: int,
         critic_dim: int,
         action_dim: int,
         image_shape: tuple[int, int, int],
     ):
-        self.actor_state = torch.zeros(steps, envs, actor_dim)
-        self.critic_state = torch.zeros(steps, envs, critic_dim)
-        self.image = torch.zeros(steps, envs, *image_shape, dtype=torch.uint8)
-        self.actions = torch.zeros(steps, envs, action_dim)
-        self.logprobs = torch.zeros(steps, envs)
-        self.values = torch.zeros(steps, envs)
-        self.rewards = torch.zeros(steps, envs)
-        self.dones = torch.zeros(steps, envs)
-        self.advantages = torch.zeros(steps, envs)
-        self.returns = torch.zeros(steps, envs)
+        self.actor_state = torch.zeros(steps, actor_dim)
+        self.critic_state = torch.zeros(steps, critic_dim)
+        self.image = torch.zeros(steps, *image_shape, dtype=torch.uint8)
+        self.actions = torch.zeros(steps, action_dim)
+        self.logprobs = torch.zeros(steps)
+        self.values = torch.zeros(steps)
+        self.rewards = torch.zeros(steps)
+        self.dones = torch.zeros(steps)
+        self.advantages = torch.zeros(steps)
+        self.returns = torch.zeros(steps)
 
     @property
     def steps(self) -> int:
         return self.actor_state.shape[0]
-
-    @property
-    def envs(self) -> int:
-        return self.actor_state.shape[1]
 
     def compute_returns(self, last_values: torch.Tensor, gamma: float, lam: float) -> None:
         """Generalised advantage estimation.
@@ -69,9 +67,9 @@ class RolloutBuffer:
         episode too: the environment has already reset it, so the next stored
         value describes a different episode and must not be credited here.
         """
-        advantage = torch.zeros(self.envs)
+        advantage = torch.zeros(())
         for step in reversed(range(self.steps)):
-            next_values = last_values if step == self.steps - 1 else self.values[step + 1]
+            next_values = last_values if step == self.steps - 1 else self.values[step]
             alive = 1.0 - self.dones[step]
             delta = self.rewards[step] + next_values * gamma * alive - self.values[step]
             advantage = delta + gamma * lam * alive * advantage
@@ -88,19 +86,11 @@ def update(
     device: torch.device,
 ) -> dict[str, float]:
     """Run the PPO epochs over one rollout and return the loss metrics."""
-    samples = buffer.steps * buffer.envs
-    batch_size = samples // cfg.num_mini_batches
+    samples = buffer.steps
+    batch_size = max(1, samples // cfg.num_mini_batches)
 
-    advantages = buffer.advantages.reshape(-1)
+    advantages = buffer.advantages
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-
-    actor_state = buffer.actor_state.reshape(samples, -1)
-    critic_state = buffer.critic_state.reshape(samples, -1)
-    image = buffer.image.reshape(samples, *buffer.image.shape[2:])
-    actions = buffer.actions.reshape(samples, -1)
-    old_logprobs = buffer.logprobs.reshape(-1)
-    old_values = buffer.values.reshape(-1)
-    returns = buffer.returns.reshape(-1)
 
     metrics = {
         "value_loss": 0.0,
@@ -116,13 +106,13 @@ def update(
         order = torch.randperm(samples)
         for start in range(0, samples, batch_size):
             index = order[start : start + batch_size]
-            state = actor_state[index].to(device)
-            critic_in = critic_state[index].to(device)
-            pixels = image[index].to(device)
-            action = actions[index].to(device)
-            old_logprob = old_logprobs[index].to(device)
-            old_value = old_values[index].to(device)
-            target = returns[index].to(device)
+            state = buffer.actor_state[index].to(device)
+            critic_in = buffer.critic_state[index].to(device)
+            pixels = buffer.image[index].to(device)
+            action = buffer.actions[index].to(device)
+            old_logprob = buffer.logprobs[index].to(device)
+            old_value = buffer.values[index].to(device)
+            target = buffer.returns[index].to(device)
             advantage = advantages[index].to(device)
 
             distribution = actor.distribution(state, pixels)

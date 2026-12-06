@@ -1,16 +1,17 @@
-"""Model-level invariants for the SO-101 arm and the workspace.
+"""Model-level invariants for the SO-101 arm and the scene it works in.
 
-Plain MuJoCo only: no GPU and no assembled scene. These lock the facts the
-task design depends on, so a model or constant change that breaks them fails
-here instead of after a training run.
+Plain MuJoCo only: no GPU and no rendering. These lock the facts the task
+design depends on, so a model or constant change that breaks them fails here
+instead of after a training run.
 """
 
 import mujoco
 import numpy as np
 import pytest
 
-from walkbaby.robot import so101_constants as so101
-from walkbaby.robot import workspace as ws
+from walkbaby.scene import assemble
+from walkbaby.scene import bin
+from walkbaby.scene import so101
 
 
 @pytest.fixture(scope="module")
@@ -19,8 +20,8 @@ def arm_model() -> mujoco.MjModel:
 
 
 @pytest.fixture(scope="module")
-def workspace_model() -> mujoco.MjModel:
-    return ws.get_spec().compile()
+def scene_model() -> mujoco.MjModel:
+    return assemble.build_model(assemble.SceneConfig())
 
 
 def _geom_pos(model, data, name):
@@ -61,17 +62,18 @@ def test_gripper_range_matches_the_model(arm_model):
 
 def test_open_gripper_clears_the_cube(arm_model):
     """At the open limit the fingertips must be further apart than the cube."""
+    size = assemble.DEFAULT_CUBES[0].size
     separation = _tip_separation(arm_model, so101.GRIPPER_RANGE[1])
-    assert separation > ws.CUBE_SIZE, (
+    assert separation > size, (
         f"open gripper separation {separation * 1000:.1f} mm does not clear a "
-        f"{ws.CUBE_SIZE * 1000:.0f} mm cube"
+        f"{size * 1000:.0f} mm cube"
     )
 
 
 def test_closed_gripper_is_narrower_than_the_cube(arm_model):
     """A full close must still be blocked by the cube, otherwise it cannot be gripped."""
     separation = _tip_separation(arm_model, so101.GRIPPER_RANGE[0])
-    assert separation < ws.CUBE_SIZE
+    assert separation < assemble.DEFAULT_CUBES[0].size
 
 
 def test_cube_size_above_the_measured_threshold():
@@ -80,7 +82,7 @@ def test_cube_size_above_the_measured_threshold():
     Measured in simulation: 16 mm and 18 mm fail at every pinch height, 20 mm
     and above are picked up and placed. See docs/task-design/pick-cube.md.
     """
-    assert ws.CUBE_SIZE >= 0.020
+    assert assemble.DEFAULT_CUBES[0].size >= 0.020
 
 
 def test_arm_mass_is_not_the_inflated_urdf_value(arm_model):
@@ -89,26 +91,34 @@ def test_arm_mass_is_not_the_inflated_urdf_value(arm_model):
     assert total < 1.0, f"arm model mass {total:.3f} kg looks like the URDF values"
 
 
-def test_workspace_has_table_box_and_cameras(workspace_model):
-    for geom in ("table", "box_floor", "box_wall_px", "box_wall_nx", "box_wall_py", "box_wall_ny"):
-        assert mujoco.mj_name2id(workspace_model, mujoco.mjtObj.mjOBJ_GEOM, geom) >= 0
-    for camera in ("front", "top"):
-        assert mujoco.mj_name2id(workspace_model, mujoco.mjtObj.mjOBJ_CAMERA, camera) >= 0
+def test_scene_has_table_bin_and_cameras(scene_model):
+    assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_GEOM, "workspace/table") >= 0
+    for camera in ("workspace/front", "workspace/top"):
+        assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_CAMERA, camera) >= 0
+    for design in bin.DESIGNS:
+        body = mujoco.mj_name2id(
+            scene_model,
+            mujoco.mjtObj.mjOBJ_BODY,
+            f"{bin.prefix(design)}{bin.body_name(design)}",
+        )
+        assert body >= 0
 
 
-def test_box_inner_width_holds_the_cube(workspace_model):
-    inner_half = ws.BOX_INNER / 2.0
-    assert inner_half > ws.CUBE_SIZE / 2.0
-    # The walls sit at +- (inner_half + wall/2) from the box centre.
-    data = mujoco.MjData(workspace_model)
-    mujoco.mj_forward(workspace_model, data)
-    px = _geom_pos(workspace_model, data, "box_wall_px")
-    nx = _geom_pos(workspace_model, data, "box_wall_nx")
-    assert px[0] - nx[0] == pytest.approx(ws.BOX_INNER + 0.004, abs=1e-6)
+def test_bin_inner_width_holds_the_cube(scene_model):
+    spec = assemble.SceneConfig().bin
+    inner_half = spec.inner / 2.0
+    assert inner_half > assemble.DEFAULT_CUBES[0].size / 2.0
+    data = mujoco.MjData(scene_model)
+    mujoco.mj_forward(scene_model, data)
+    px = _geom_pos(scene_model, data, f"{bin.prefix(spec.design)}wall_px")
+    nx = _geom_pos(scene_model, data, f"{bin.prefix(spec.design)}wall_nx")
+    assert px[0] - nx[0] == pytest.approx(spec.inner + spec.wall, abs=1e-6)
 
 
-def test_target_spawn_is_clear_of_the_box():
-    dx = abs(ws.CUBE_SPAWN[0] - ws.BOX_CENTER[0])
-    dy = abs(ws.CUBE_SPAWN[1] - ws.BOX_CENTER[1])
-    outer_half = ws.BOX_INNER / 2.0 + 0.004
-    assert dx > outer_half + ws.CUBE_SIZE / 2.0 or dy > outer_half + ws.CUBE_SIZE / 2.0
+def test_target_spawn_is_clear_of_the_bin():
+    cube = assemble.DEFAULT_CUBES[0]
+    spec = assemble.SceneConfig().bin
+    dx = abs(cube.position[0] - spec.position[0])
+    dy = abs(cube.position[1] - spec.position[1])
+    outer_half = spec.inner / 2.0 + spec.wall
+    assert dx > outer_half + cube.size / 2.0 or dy > outer_half + cube.size / 2.0

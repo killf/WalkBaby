@@ -12,7 +12,7 @@ spec:
       containers:
         - name: trainer
           image: walkbaby:latest
-          args: ["train", "WalkBaby-PickCube-ArmOnly", "--num-envs", "1024"]
+          args: ["train", "WalkBaby-PickCube-ArmOnly", "--max-iterations", "3000"]
           resources:
             requests:
               cpu: "4"

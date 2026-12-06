@@ -69,7 +69,7 @@ These values are consistent with Menagerie's `frictionloss=0.052` and `armature=
 
 ### 2.5 Penalty sign convention
 
-**[confirmed]** Every cost function in `tasks/mdp.py` returns a value **≤ 0** and takes a **positive** weight; every reward returns ≥ 0 and also takes a positive weight. `REWARD_WEIGHTS` therefore contains no negative numbers, and a sign error cannot double-negate a penalty into a reward for the violation. `tests/test_pick_cube.py` asserts both halves: all weights positive, and the weighted penalties non-positive on a real step.
+**[confirmed]** Every cost function of `PickCubeEnv` returns a value **≤ 0** and takes a **positive** weight; every reward returns ≥ 0 and also takes a positive weight. `REWARD_WEIGHTS` therefore contains no negative numbers, and a sign error cannot double-negate a penalty into a reward for the violation. `tests/test_pick_cube.py` asserts both halves: all weights positive, and the weighted penalties non-positive on a real step.
 
 The check that settles it at run time: on every run, every `reward/<penalty>` column in `logs/<experiment>/progress.csv` must be ≤ 0.
 
@@ -209,8 +209,12 @@ The first version implements only the `joint_vel_hinge` weight schedule (0.01 �
 | --- | --- | --- | --- |
 | Cube | Position, orientation | ±30 mm, ±0.35 rad yaw | Implemented, every reset |
 | Distractors | Position, orientation | ±40 mm, full yaw | Implemented, every reset |
+| Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size` |
+| Cube | Colour | Hue jitter | Implemented, `RandomizationConfig.cube_hue` |
+| Bin | Position, size, colour, design | Configurable | Implemented, `RandomizationConfig.bin_*` |
+| Ground | Style | One of ten | Implemented, `RandomizationConfig.ground_style` |
+| Robot | Colour | Hue jitter | Implemented, `RandomizationConfig.robot_hue` |
 | Cube | Mass | ±20% | Designed, not implemented |
-| Cube | Size tolerance | ±0.1 mm | Designed, not implemented |
 | Distractors | Colour | Fixed per cube | The target's colour must never coincide with a distractor's |
 | Fingertip | Sliding friction | 0.3 – 1.5 | Implemented |
 | Fingertip | Torsional friction | 1e-4 – 2e-2 | Implemented, log-uniform |
@@ -218,19 +222,23 @@ The first version implements only the `joint_vel_hinge` weight schedule (0.01 �
 | Observations | Joint position / velocity noise | ±0.01 rad, ±1.5 rad/s | Implemented, actor only |
 | Table | Sliding friction | **[open]** | |
 | Actuator | Supply voltage | Real battery range | Needs the motor model of §2.4 |
-| Actuator | Command delay | Measured on the real kit | |
+| Actuator | Command delay | Measured on the real kit | | 
 | Observations | Camera noise, lighting, image jitter | | Must not hide the target's colour |
 
-No randomization may accumulate across resets. The fingertip friction is written through `SimBatch.expand("geom_friction")` as an absolute value per environment, which cannot drift; `tests/test_pick_cube.py` resets twice and asserts the values are unchanged.
+The randomization lives in the environment (`PickCubeEnv._randomize_scene`) and is
+written into the compiled model as absolute values, so no randomization may
+accumulate across resets: the fingertip friction is written as an absolute value,
+and the sizes, colours and positions are written whole. `tests/test_pick_cube.py`
+resets twice and asserts that the friction is unchanged.
 
 ## 10. Acceptance
 
 | Level | Evidence | Criterion |
 | --- | --- | --- |
 | Model | `tests/test_so101_model.py` | M1–M5 resolved; fingertip separation at the open limit exceeds the target width |
-| Geometry | Pick-and-place script | A 30 mm cube is grasped, carried and released into the box in simulation (§3.3); to be repeated on the current stack (D11) |
+| Geometry | Pick-and-place script | A 30 mm cube is grasped, carried and released into the bin in simulation (§3.3); to be repeated on the current stack (D11) |
 | Configuration | CPU unit tests | Control rate, observation split, reward signs, DR non-accumulation, scene options, name-based addressing |
-| Training smoke | 64 envs × 5 iterations | No NaN, every reward term computable, every penalty ≤ 0, checkpoints written |
+| Training smoke | One environment × 5 iterations | No NaN, every reward term computable, every penalty ≤ 0, checkpoints written |
 | Export | `--export-onnx` | The ONNX graph takes `state (batch, 18)` and `image (batch, 128, 96, 3)` and emits `action (batch, 6)`, with the normalizer inside |
 | Task | Success-rate curve | Fixed-pose and randomised-pose success rates reach the agreed baseline (**[open] D6**) |
 
