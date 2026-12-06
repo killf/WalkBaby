@@ -10,10 +10,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
-from walkbaby.image import write_png
 from walkbaby.rl.policy import Actor
 from walkbaby.tasks import make_env, task_ids
 
@@ -58,7 +58,10 @@ def main(argv: list[str] | None = None) -> int:
             obs, rewards, terminated, truncated, _ = env.step(action.cpu().numpy())
             returns += sum(rewards.values())
             for index in range(args.num_envs):
-                write_png(args.out / f"env{index}" / f"{step:05d}.png", obs["camera"][index])
+                frame = args.out / f"env{index}" / f"{step:05d}.png"
+                frame.parent.mkdir(parents=True, exist_ok=True)
+                # MuJoCo renders RGB, OpenCV writes BGR.
+                cv2.imwrite(str(frame), cv2.cvtColor(obs["camera"][index], cv2.COLOR_RGB2BGR))
             print(
                 f"step {step:4d} | reward {sum(rewards.values()).mean():+8.3f} | "
                 f"return {returns.mean():+9.3f} | done {int((terminated | truncated).sum())}",

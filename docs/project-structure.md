@@ -85,7 +85,6 @@ WalkBaby/
 │   │   ├── so101_constants.py        # arm names, HOME pose, joint / geom / site patterns
 │   │   ├── workspace.py              # table, box, cubes: geometry constants and specs
 │   │   └── workspace.xml             # the table, the box and the scene cameras
-│   └── image.py                      # dependency-free PNG writer for replay frames
 └── tests/                            # CPU invariants: task, model, scene assembly
 ```
 
