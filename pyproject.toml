@@ -5,32 +5,54 @@ build-backend = "uv_build"
 [project]
 name = "walkbaby"
 version = "0.1.0"
-description = "RL training environments for the LeKiwi mobile manipulator and its follower arm, built on mjlab"
+description = "RL training environments for the LeKiwi mobile manipulator and its SO-101 follower arm, built on MuJoCo and PyTorch"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  # MuJoCo Warp + PPO training framework. The `cu128` extra pulls the CUDA 12.8
-  # wheel index for torch (see [tool.uv.sources] below).
-  "mjlab[cu128]==1.6.1",
-  # Direct dependency on purpose: uv applies [tool.uv.sources] to DIRECT deps
-  # only, so the cu128 index binding has to live here (same trick as
-  # microduck_rl's torch pin).
-  "torch>=2.7.0",
-  # Warp is pulled from the NVIDIA index so the wheel ships the CUDA 12 runtime
-  # build instead of the CUDA 13 build on PyPI (driver 525+ works).
-  "warp-lang>=1.14.0",
-  # Export / runtime verification of the exported policy.
-  "onnxruntime>=1.19.0",
-  "huggingface_hub>=0.27.0",
+  # Physics (mujoco.batch runs the parallel environments) and arrays. The
+  # training stack is PyTorch, which is an extra because its wheels are
+  # published per hardware stack.
+  "mujoco>=4.1.0",
+  "numpy>=2.5.5",
 ]
 
-[project.entry-points."mjlab.tasks"]
-# mjlab auto-imports every package registered under this group (see
-# mjlab/__init__.py::_import_registered_packages), so importing walkbaby.tasks
-# is enough to register our tasks in `train` / `play` / `list-envs`.
-walkbaby = "walkbaby.tasks"
+[project.optional-dependencies]
+# torch is published per hardware stack and the two stacks cannot be installed
+# side by side, so it is an extra: `uv sync --extra cuda` or
+# `uv sync --extra rocm`.
+#
+# NVIDIA: CUDA 12.8 torch, used when a CUDA GPU is available.
+cuda = [
+  # Direct dependency on purpose: uv applies [tool.uv.sources] to DIRECT
+  # dependencies only, so the index bindings have to live here.
+  "torch>=2.7.0",
+]
+# AMD: ROCm torch for the gfx1151 target (Radeon 8060S / Strix Halo). This is
+# the build the development machine trains with.
+rocm = [
+  # The ROCm runtime and the device libraries. All of them are direct
+  # dependencies because uv only honours a source binding for direct ones.
+  "amd-torch-device-gfx1151==2.14.0+rocm10.2.0",
+  "amd-torch-device-gfx115x==2.14.0+rocm10.2.0",
+  "rocm[libraries]==10.2.0",
+  "rocm-bootstrap>=0.3.0",
+  "rocm-sdk-core==10.2.0",
+  "rocm-sdk-libraries==10.2.0",
+  "rocm-sdk-device-gfx1151==10.2.0",
+  "torch==2.14.0+rocm10.2.0",
+]
+# Exporting a trained policy to ONNX. Not needed for training; the deployment
+# side loads the ONNX file, so this stays optional.
+export = [
+  "onnx>=1.16.0",
+]
+
+[project.scripts]
+train = "walkbaby.cli.train:main"
+play = "walkbaby.cli.play:main"
+list-envs = "walkbaby.cli.list_envs:main"
 
 [dependency-groups]
 dev = [
@@ -39,9 +61,10 @@ dev = [
 ]
 
 [tool.uv]
-# Warp and torch come from explicit indexes; everything else from PyPI.
+# The two accelerator builds are mutually exclusive: torch resolves to a
+# different version and a different index in each.
 conflicts = [
-  [{ extra = "cu128" }, { extra = "cpu" }],
+  [{ extra = "cuda" }, { extra = "rocm" }],
 ]
 
 [[tool.uv.index]]
@@ -50,13 +73,25 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [[tool.uv.index]]
-name = "nvidia"
-url = "https://pypi.nvidia.com/"
+name = "amd-rocm"
+url = "https://stable.repo.amd.com/rocm/whl-next/"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-warp-lang = { index = "nvidia" }
+torch = [
+  { index = "pytorch-cu128", extra = "cuda" },
+  # Pinned to the Windows wheel on purpose: AMD publishes one version for
+  # Linux and Windows, but only the Windows wheel omits the Linux-only triton
+  # dependency, and uv resolves the metadata once per version.
+  { url = "https://stable.repo.amd.com/rocm/whl-next/torch/torch-2.14.0%2Brocm10.2.0-cp312-cp312-win_amd64.whl", extra = "rocm" },
+]
+amd-torch-device-gfx1151 = { index = "amd-rocm", extra = "rocm" }
+amd-torch-device-gfx115x = { index = "amd-rocm", extra = "rocm" }
+rocm = { index = "amd-rocm", extra = "rocm" }
+rocm-bootstrap = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-core = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-libraries = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-device-gfx1151 = { index = "amd-rocm", extra = "rocm" }
 
 [tool.ruff]
 src = ["src"]

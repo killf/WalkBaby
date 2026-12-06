@@ -1,6 +1,6 @@
 """Model-level invariants for the SO-101 arm and the workspace.
 
-Plain MuJoCo only: no GPU, no warp, no mjlab scene. These lock the facts the
+Plain MuJoCo only: no GPU and no assembled scene. These lock the facts the
 task design depends on, so a model or constant change that breaks them fails
 here instead of after a training run.
 """

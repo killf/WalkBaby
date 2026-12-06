@@ -10,109 +10,101 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 | Item | Fact | Consequence |
 | --- | --- | --- |
-| Development machine | Python 3.12, uv, Docker, no CUDA device | Cannot train locally |
-| Warp acceleration | NVIDIA Warp's GPU backend supports CUDA GPUs only (Warp compatibility matrix) | mjlab training requires an NVIDIA GPU |
-| Local training | No CUDA device, and the alternatives do not close the gap: MJX-JAX needs ROCm on Linux, and Genesis rigid bodies are not differentiable | Training runs on cluster GPUs only |
-| Local verification | **[confirmed]** The task builds and steps locally with Warp's CPU backend | Config errors, shapes, NaNs and reward signs are caught before any cluster time is spent |
-| Training target | Single NVIDIA A10 (24 GB) class GPU | 4096 parallel environments at 30 Hz is the working point |
-| Local role | Model generation and validation, CPU configuration tests, small-scale smoke tests, export verification | Kept separate from training |
+| Training stack | Plain MuJoCo (`mujoco.batch`) + PyTorch; PPO is implemented in this repository | No GPU physics backend is needed, and no training framework is pinned |
+| Development machine | Windows, Python 3.12, uv, AMD Radeon 8060S (gfx1151) | Trains locally: physics on the CPU, the policy network on the AMD GPU through ROCm torch |
+| Local throughput | **[confirmed]** 256 environments at 62 ms per policy step ≈ 4,100 env-frames/s, rendering included | The environment is no longer the bottleneck; the network update is |
+| Network update | **[confirmed]** One PPO update at 256 envs × 24 steps takes ≈ 24 s with the pooled encoder, ≈ 62 s without | MIOpen's dense-convolution backward pass is pathologically slow on gfx1151; see [Task Design §4](../task-design/pick-cube.md) |
+| Rendering | `MUJOCO_GL=glfw` on Windows (the only backend the wheels ship there), `egl` or `osmesa` on Linux | The camera observation needs a GL context; `render=False` skips it for CPU-only tests |
+| NVIDIA machines | The `cuda` extra installs the cu128 torch build | Cluster training works the same way; nothing in the task code is vendor-specific |
 
 ### 1.2 Division of work
 
-**[proposed]** The development machine does four things: generate and validate the model, run CPU configuration tests, smoke-test a handful of environments, and verify the exported policy. Training runs on cluster GPUs through the container image.
+**[confirmed]** The development machine does everything: model validation, CPU invariants, smoke tests, full training runs, replay and ONNX export. The cluster is an option for longer runs, not a requirement.
 
 ## 2. Dependencies and versions
 
-**[confirmed]** `uv.lock` resolves 153 packages. The pinned combination is a single generation and is not mixed with any other:
+**[confirmed]** The runtime dependencies are `mujoco` and `numpy`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
 
-| Package | Locked version | Note |
+| Package | Version | Note |
 | --- | --- | --- |
-| `mjlab` | 1.6.1 | Latest PyPI release; includes `tasks/manipulation` (`lift_cube_env_cfg.py`, `rl/runner.py`) and the built-in DC motor actuator |
-| `mujoco` | 3.11.0 | |
-| `mujoco-warp` | 3.11.0 | |
-| `warp-lang` | 1.20.0 | From `pypi.nvidia.com`, so the wheel ships the CUDA 12 runtime build |
-| `torch` | 2.11.0+cu128 | From the PyTorch cu128 index |
-| `rsl-rl-lib` | 5.4.2 | PPO implementation used by mjlab |
-| `numpy` | 2.5.5 | |
-| `tyro` | 1.0.17 | mjlab's CLI |
-| `viser` | 1.1.1 | mjlab's viewer |
-| Python | >= 3.12, < 3.13 | |
+| `mujoco` | ≥ 4.0.1 (4.1.0 installed) | `mujoco.batch` runs the parallel environments |
+| `numpy` | ≥ 2.0.0 | Every MDP function and the whole environment step are NumPy |
+| `torch` | 2.14.0+rocm10.2.0 (`rocm`), cu128 build (`cuda`) | From the AMD ROCm index for gfx1151, resp. the PyTorch cu128 index |
+| `onnx` | ≥ 1.16.0 | Optional `export` extra, needed only to write a policy file |
+| Python | ≥ 3.12, < 3.13 | |
 
-`pyproject.toml` declares `mjlab[cu128]==1.6.1` with `torch` and `warp-lang` as **direct** dependencies: uv applies `[tool.uv.sources]` index bindings to direct dependencies only, so the cu128 and NVIDIA index bindings have to live there.
+The accelerator is an **extra**, because torch is published per hardware stack and the two stacks cannot be installed side by side: `uv sync --extra cuda` for the NVIDIA build, `uv sync --extra rocm` for the local AMD build. One `uv.lock` carries both.
+
+`pyproject.toml` lists `torch` and the ROCm runtime packages as **direct** dependencies of the extras: uv applies `[tool.uv.sources]` index bindings to direct dependencies only, so the cu128 and AMD index bindings have to live there.
 
 `better-actuator-models` is not a dependency; see [Task Design §2.4](../task-design/pick-cube.md).
 
 ### 2.1 Why the versions are pinned this way
 
-- mjlab 1.6.1 and mjlab 1.3.0 are not interchangeable: 1.6.1's `joint_velocity_hinge_penalty` returns `(excess**2).sum(dim=-1)`, which is ≥ 0 despite its docstring, so its weight has to be negative. See [Task Design §2.5](../task-design/pick-cube.md).
-- The LeRobot EnvHub environment pins `mujoco==4.0.1`, which cannot coexist with mjlab 1.6.1's `mujoco 3.11.0` in one environment. WalkBaby therefore borrows that environment's **XML and assets only**, never its `env.py`.
-- Warp's PyPI wheel is a CUDA 13 build; the NVIDIA index provides the CUDA 12 build, which works with driver 525 and later.
+- The LeRobot EnvHub environment pins `mujoco==4.0.1`; WalkBaby requires `>=4.0.1` and borrows that environment's **XML and assets only**, never its `env.py`.
+- The `export` extra is separate so that a training image does not carry the exporter, and a deployment image does not need PyTorch.
 
 ## 3. Container image
 
-**[confirmed]** `Dockerfile` builds from `nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04`:
+**[confirmed]** `Dockerfile` builds from `nvidia/cuda:12.9.1-base-ubuntu24.04`:
 
 | Aspect | Setting | Reason |
 | --- | --- | --- |
-| Base image | `nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04` | Matches the cu128 torch wheels |
-| Package manager | `uv` 0.12.10 as a static binary | Matches the local toolchain; `uv sync --frozen` reproduces the lock exactly |
+| Base image | `nvidia/cuda:12.9.1-base-ubuntu24.04` | The CUDA runtime ships in the pip wheels; the base only needs the driver-side libraries |
+| Package manager | `uv` 0.12.10 as a static binary | Matches the local toolchain; `uv sync --frozen --extra cuda` reproduces the lock exactly |
 | Python | `UV_PYTHON=3.12` | Same range as `requires-python` |
 | Environment | `UV_PROJECT_ENVIRONMENT=/app/.venv` | Predictable path for the entrypoint |
-| Rendering | `MUJOCO_GL=egl` | Headless GPU rendering for the cameras |
+| Rendering | `MUJOCO_GL=egl`, `MUJOCO_EGL_DEVICE_ID=0` | Headless GPU rendering for the wrist camera |
 | GPU access | `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics` | Needed for EGL |
 | Layers | BuildKit cache mount for `uv`, dependencies synced before the source is copied | Source edits do not invalidate the dependency layer |
 | User | Non-root, uid 1000 | Matches the volume permissions on cluster nodes |
 | Entrypoint | `uv run --frozen --no-sync` | Never re-resolves dependencies at run time |
 | Command | `list-envs` | A cheap health check that the task registry loads |
 
-**Unverified**: `docker build --check` has not completed (the CUDA base image pull is slow), and no image has been built on a machine with an NVIDIA GPU yet. The build and a container smoke test must be re-run on the cluster.
+**Unverified**: the image has not been built or run since the migration away from the previous training stack.
 
 ## 4. Cluster training
 
-**[confirmed]** Training runs as a Kubernetes Job on a managed GPU virtual node. `k8s.example.yaml` is committed; `k8s.yaml` is the local copy that git does not track (`.gitignore` lists `/k8s.yaml`), and only its namespace, image and wandb key differ. `WALKBABY_K8S_CFG` names the cluster kubeconfig.
+**[confirmed]** Training can run as a Kubernetes Job on a managed GPU node. `k8s.example.yaml` is committed; `k8s.yaml` is the local copy that git does not track (`.gitignore` lists `/k8s.yaml`), and only its namespace, image and scheduling differ.
 
 ```bash
 cp k8s.example.yaml k8s.yaml   # untracked
-# edit namespace, image and the wandb key
-uv run scripts/submit_cluster.py --dry-run
-uv run scripts/submit_cluster.py
+# edit namespace, image, node selector and the log PVC
+kubectl --kubeconfig "$KUBECONFIG" apply -f k8s.yaml
 ```
 
-`scripts/submit_cluster.py` applies `k8s.yaml` with `kubectl --kubeconfig $WALKBABY_K8S_CFG apply` (`--dry-run=client` with `--dry-run`). It does no templating: the manifest is the single source of truth.
+The manifest is the single source of truth; there is no submit script and no templating.
 
 | Item | Value | Reason |
 | --- | --- | --- |
-| GPU | 1 × NVIDIA A10, `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values; the pool's other GPU type (L4) is not a training card |
-| Instance family | The preferred-instance-family label, filled in `k8s.yaml` | The A10 lives in one family; one card normalizes to a fixed CPU/memory shape |
-| Driver | The node's driver exposes CUDA 12.8 | The image must not need a newer runtime |
-| Placement | A virtual-node `nodeSelector` plus its `NoSchedule` toleration; `k8s.yaml` also pins the zone that offers the GPU family | The cluster's regular node has no GPU, so the Job runs on a virtual node |
-| Image pull | A docker-registry pull secret on the pod | A virtual node has no node-level registry credentials |
-| Resources | 26 CPU / 112Gi / 60Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
+| Args | `train WalkBaby-PickCube-ArmOnly --num-envs 1024` | The CLI flags of §5 |
+| GPU | `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values |
+| Resources | 4 CPU / 8Gi / 20Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
+| Logs | A `walkbaby-logs` PVC mounted at `/app/logs` | Checkpoints and `progress.csv` survive the pod |
 | Restart policy | `Never`, with `backoffLimit: 0` | A failed training run is inspected, not silently retried |
-| wandb | `WANDB_API_KEY` as a pod environment variable, filled in `k8s.yaml` | The file is untracked, so the key stays out of the repository |
 
-**[confirmed]** A throwaway probe Job (2026-12-05) scheduled onto a virtual GPU node, pulled its image through the pod's pull secret, and `nvidia-smi` reported an A10 with CUDA 12.8 and 23028 MiB. A torch build for CUDA 13.2 fails on that driver, so the training image has to stay on a CUDA 12.8 runtime. The probe Job and its PVC were deleted afterwards.
-
-**[open]** The training image has never been pushed — there are no push credentials for the registry yet — so `image:` still reads `walkbaby:latest`. The Job mounts no volume, so checkpoints and the exported ONNX disappear when the pod exits.
+**[open]** The training image has never been pushed — there are no push credentials for the registry yet — so `image:` still reads `walkbaby:latest`.
 
 ## 5. Commands
 
 | Command | Purpose |
 | --- | --- |
-| `uv sync --frozen --no-dev` | Create the environment exactly as locked |
-| `uv run python -m walkbaby.robot.build_lekiwi_mjcf` | Generate the base MJCF from the LeKiwi URDF |
-| `uv run scripts/check_model.py` | Validate limits, masses, fingertip clearance and forward kinematics |
-| `uv run --with pytest pytest tests/` | CPU configuration invariants and mdp regression tests |
-| `uv run train <TASK> --env.scene.num-envs 4 --agent.max_iterations 2` | Local smoke test: shapes, NaN, reward terms computable |
-| `uv run train <TASK> --env.scene.num-envs 4096` | Full training on a CUDA machine |
-| `uv run scripts/submit_cluster.py` | `kubectl apply -f k8s.yaml` against the cluster named by `WALKBABY_K8S_CFG` |
-| `uv run play <TASK> --wandb-run-path <entity/project/run_id>` | Replay a trained policy |
-| — | No separate export command: `ManipulationOnPolicyRunner.save()` writes `<run>.onnx` next to every checkpoint, with the observation normalizer baked in and the joint/action metadata attached |
-| `uv run train <TASK> --agent.load-checkpoint model_XXXX.pt --agent.resume True` | Resume from a checkpoint |
+| `uv sync --extra rocm` | Create the environment with the AMD build |
+| `uv sync --extra cuda` | Same, with the NVIDIA build |
+| `uv sync --extra rocm --extra export` | Adds `onnx` for the export step |
+| `uv run --extra rocm list-envs` | Print the registered task ids |
+| `uv run --extra rocm --with pytest pytest tests/` | CPU invariants: task, model, scene assembly |
+| `uv run --extra rocm train <TASK> --num-envs 64 --max-iterations 5 --num-steps-per-env 8` | Smoke test: shapes, NaN, reward terms computable |
+| `uv run --extra rocm train <TASK> --num-envs 256` | Full training |
+| `uv run --extra rocm train <TASK> --checkpoint model_XXXX.pt --resume` | Resume from a checkpoint |
+| `uv run --extra rocm play <TASK> --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` | Replay a trained policy and write the wrist frames as PNGs |
+| `uv run --extra rocm --extra export train <TASK> --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` | Export the actor of a checkpoint to ONNX, normalizer baked in |
 
-Task ids for the first release: `WalkBaby-PickCube-ArmOnly` and `WalkBaby-PickCube-LeKiwi`.
+`uv run` re-syncs the environment, so it has to repeat the extra: without it the accelerator build is uninstalled and replaced by a CPU-only torch.
 
-The local smoke test runs a handful of environments; CPU Warp is enough for shape and numerical checks, never for training.
+Task id for the first release: `WalkBaby-PickCube-ArmOnly`. `WalkBaby-PickCube-LeKiwi` is designed, not registered.
+
+Training writes `logs/walkbaby_pick_cube/progress.csv` and `model_<iteration>.pt` next to it; nothing is sent anywhere. Export is explicit: a checkpoint does **not** get a sibling ONNX file on its own, and a hand-converted checkpoint would lose the normalizer.
 
 ## 6. Real-robot interface
 
@@ -130,36 +122,50 @@ This round fixes the interface only; the runtime is not implemented.
 | Control loop ceiling | 30 Hz |
 | Watchdog | Stops if no command arrives within 500 ms |
 
-### 6.2 Base kinematics
+### 6.2 The observation and action contract
 
-The conversion constants in the driver must match the simulation: `wheel_radius=0.05`, `base_radius=0.125`, wheel mounting angles `[240, 0, 120]` minus 90°. The policy outputs a body velocity command; the simulation converts it to three wheel velocities with the same constants.
+**[confirmed]** The exported ONNX graph takes exactly two inputs and emits one output:
 
-### 6.3 Control rate
+| Tensor | Shape | Content |
+| --- | --- | --- |
+| `state` | (batch, 18) | Joint position relative to HOME (6), joint velocity (6), **previous action** (6) |
+| `image` | (batch, 128, 96, 3) | Wrist camera, raw `[0, 255]` |
+| `action` | (batch, 6) | The policy output `a`; the joint target is `HOME + 0.5 · a` |
 
-**[confirmed]** Training and deployment both run at 30 Hz: simulation timestep 1/240 s with `decimation=8`. LeRobot's environments declare `fps: 30`, and the real driver's loop ceiling is 30 Hz, so no resampling is needed and no retraining is required for a rate change.
+Three consequences for the adapter: the previous action is the previous **commanded** `a`, not the measured joint position; the image is neither scaled nor normalized on the deployment side, because both live inside the graph; and the `HOME + 0.5 · a` mapping must be applied before `send_action`.
 
-### 6.4 Calibration
+### 6.3 Base kinematics
+
+The conversion constants in the driver must match the simulation: `wheel_radius=0.05`, `base_radius=0.125`, wheel mounting angles `[240, 0, 120]` minus 90°. The policy would output a body velocity command; the simulation would convert it to three wheel velocities with the same constants. Not implemented.
+
+### 6.4 Control rate
+
+**[confirmed]** Training and deployment both run at 30 Hz: simulation timestep 1/240 s with `decimation=8`. LeRobot's environments declare `fps: 30`, and the real driver's loop ceiling is 30 Hz, so no resampling is needed.
+
+### 6.5 Calibration
 
 The arm's zero pose and direction come from the real kit's calibration file; the MJCF's HOME pose and limits must be aligned with it. Otherwise the policy learns poses the real arm cannot reach. LeRobot's `lerobot-find-joint-limits` script measures the real joint limits and is the tool for this.
 
-### 6.5 Deployment path
+### 6.6 Deployment path
 
-**[proposed]** The exported ONNX policy is wrapped in a small LeRobot-side adapter that maps the observation contract onto LeRobot's names (`observation.images.front`, `observation.images.wrist`, `observation.state`) and the action contract onto `send_action({"shoulder_pan.pos": …, …})`. The same adapter runs against the sim robot (`--robot.type=sim --robot.env.type=envhub`) and against the real follower, so the deployed path is exercised before hardware.
+**[proposed]** The exported ONNX policy is wrapped in a small LeRobot-side adapter that maps the observation contract of §6.2 onto LeRobot's names and the action contract onto `send_action({"shoulder_pan.pos": …, …})`. The same adapter runs against the sim robot (`--robot.type=sim --robot.env.type=envhub`) and against the real follower, so the deployed path is exercised before hardware.
 
 ## 7. Lifecycle and failure handling
 
 | Scenario | Behaviour |
 | --- | --- |
-| Local smoke test fails | Do not submit to the cluster; fix the configuration first |
-| Training produces NaN | The `nan` termination catches it; locate the first environment and reward term in wandb, resume from the previous checkpoint |
-| Cluster job fails | Distinguish an environment problem from a task problem using the logs and checkpoints; do not change the reward in response |
-| Export | Automatic: every saved checkpoint gets a sibling `<run>.onnx` with the normalizer baked in. A hand-converted checkpoint loses the normalizer and the deployed observations go unnormalized |
-| Image build fails on the cluster | Compare the cluster's CUDA driver version against the image's CUDA 12.8 base before changing the base image |
+| Smoke test fails | Do not launch a long run; fix the configuration first |
+| Training produces NaN | The `nan` termination catches it and the cause is counted in `progress.csv`; resume from the previous checkpoint |
+| A penalty term goes positive | The reward sign convention is broken ([Task Design §2.5](../task-design/pick-cube.md)); stop and fix `mdp.py`, do not tune weights |
+| A run "fails" | Evaluate the actual checkpoint with `play` and look at the frames before changing rewards |
+| Export | Explicit, with `--export-onnx`; never hand-convert a checkpoint, because the normalizer would be lost and the deployed observations would go unnormalized |
+| Image build fails on the cluster | Compare the cluster's driver version against the image's CUDA base before changing the base image |
 
 ## 8. Open items
 
 | ID | Question | Blocks | Recommendation |
 | --- | --- | --- | --- |
-| D1 | Cluster access and deploy manifest | §4 | The Job manifest and the submit script are in the repository; only the local manifest copy and a pushed image are missing |
-| D5 | How the base is driven in simulation | The `lekiwi` embodiment | Velocity-type actuators with the same kinematics constants as §6.2; no physical omni-wheel model (many contacts, hard to calibrate) |
+| D1 | Cluster access and a pushed image | §3, §4 | The Job manifest is in the repository; only the local manifest copy and a pushed image are missing |
+| D5 | How the base is driven in simulation | The `lekiwi` embodiment | Velocity-type actuators with the same kinematics constants as §6.3; no physical omni-wheel model (many contacts, hard to calibrate) |
 | D7 | Whether the base needs its own policy or a high-level command | The `lekiwi` embodiment | Keep the first release's base under high-level velocity commands from the arm policy, not a separate locomotion policy |
+| D12 | Numerical check of the exported graph | §6.2 | The ONNX structure and its initializers are verified; comparing its output against the PyTorch actor needs `onnxruntime`, which is not a dependency yet |

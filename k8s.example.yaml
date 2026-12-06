@@ -12,13 +12,18 @@ spec:
       containers:
         - name: trainer
           image: walkbaby:latest
-          args: ["train", "WalkBaby-PickCube-ArmOnly", "--env.scene.num-envs", "4096", "--agent.logger", "wandb"]
-          env:
-            - name: WANDB_API_KEY
-              value: ""
+          args: ["train", "WalkBaby-PickCube-ArmOnly", "--num-envs", "1024"]
           resources:
             requests:
               cpu: "4"
               memory: 8Gi
               ephemeral-storage: 20Gi
               nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: logs
+              mountPath: /app/logs
+      restartPolicy: Never
+      volumes:
+        - name: logs
+          persistentVolumeClaim:
+            claimName: walkbaby-logs

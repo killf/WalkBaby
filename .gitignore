@@ -225,10 +225,12 @@ __marimo__/
 # MuJoCo writes this log into the working directory whenever the model has warnings
 MUJOCO_LOG.TXT
 
-# Training output: run directories, checkpoints, exported policies and wandb runs
+# Training output: run directories, checkpoints and exported policies
 logs/
-wandb/
 *.onnx
 
 # Local Job manifest (namespace, image, PVC, node affinity); k8s.example.yaml is committed.
 /k8s.yaml
+
+# Editor state
+.idea/

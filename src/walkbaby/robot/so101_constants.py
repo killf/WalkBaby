@@ -1,8 +1,11 @@
-"""SO-101 arm: MJCF path, actuator and initial-state configuration.
+"""SO-101 arm: MJCF path, joint and geom name patterns, HOME pose.
 
 The model is MuJoCo Menagerie's ``robotstudio_so101`` (Apache-2.0), vendored
 unchanged under ``so101/``. Its joint and actuator names are identical to
 LeRobot's ``so101_follower``, so no name translation is needed on deployment.
+
+The arm is attached to the scene with the prefix ``robot/``, so every element
+below is addressed as ``robot/<name>`` in the compiled model.
 """
 
 import math
@@ -14,6 +17,9 @@ from .workspace import TABLE_HEIGHT
 
 SO101_XML: Path = Path(__file__).parent / "so101" / "so101.xml"
 assert SO101_XML.exists(), f"missing SO-101 model: {SO101_XML}"
+
+ENTITY_PREFIX = "robot"
+"""Prefix the arm's elements carry in the assembled scene."""
 
 ##
 # Names. Selectors in observations, actions and rewards use these patterns;
@@ -70,42 +76,25 @@ HOME_JOINT_POS: dict[str, float] = {
 
 # The arm is bolted to the table surface, which sits TABLE_HEIGHT above the
 # floor (see workspace.py).
+ARM_BASE_POS = (0.0, 0.0, TABLE_HEIGHT)
 
 ##
 # Actuators. The model already declares one STS3215 position servo per joint
 # (kp=998.22, kv=2.731, forcerange +-2.94 N*m, frictionloss=0.052, armature=0.028).
-# Wrapping them keeps the simulation identical to the validated grasp runs.
+# The environment drives those servos directly, which keeps the simulation
+# identical to the validated grasp runs.
 #
-# The planned fidelity upgrade is mjlab's BuiltinDcMotorActuatorCfg seeded with
-# BAM's STS3215 identification (kt=1.2753, R=2.7534, armature=0.0216,
+# A later fidelity upgrade would replace them with an explicit DC-motor model
+# seeded with BAM's STS3215 identification (kt=1.2753, R=2.7534, armature=0.0216,
 # Coulomb 0.0533, viscous 0.0282); it needs the real kit's supply voltage and
-# measured command delay before it can replace the servos above.
+# measured command delay first.
 ##
+
 
 def get_spec() -> mujoco.MjSpec:
     return mujoco.MjSpec.from_file(str(SO101_XML))
 
 
-def get_so101_robot_cfg():
-    """EntityCfg for the arm alone, base fixed at the env origin.
-
-    mjlab is imported here, not at module scope: `import mjlab` loads every
-    registered task package, and walkbaby.tasks imports this module, so a
-    module-level import makes `import walkbaby.robot.so101_constants` circular
-    and leaves the task unregistered.
-    """
-    from mjlab.actuator import XmlActuatorCfg
-    from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
-
-    return EntityCfg(
-        init_state=EntityCfg.InitialStateCfg(
-            pos=(0.0, 0.0, TABLE_HEIGHT),
-            joint_pos=HOME_JOINT_POS,
-            joint_vel={".*": 0.0},
-        ),
-        spec_fn=get_spec,
-        articulation=EntityArticulationInfoCfg(
-            actuators=(XmlActuatorCfg(target_names_expr=ALL_JOINTS),),
-            soft_joint_pos_limit_factor=0.95,
-        ),
-    )
+def name(element: str) -> str:
+    """The arm's element name as it appears in the assembled scene."""
+    return f"{ENTITY_PREFIX}/{element}"

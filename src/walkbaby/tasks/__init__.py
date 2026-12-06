@@ -1,25 +1,28 @@
-"""Task registration.
+"""Task registry.
 
-mjlab imports this module through the ``mjlab.tasks`` entry point declared in
-``pyproject.toml``, so every ``register_mjlab_task`` call below runs before
-``train`` / ``play`` / ``list-envs`` resolve a task id.
+``list-envs`` and the training entry points resolve a task id through
+:func:`make_env`, so adding a task means adding one entry here.
 """
 
-from mjlab.tasks.manipulation.rl import ManipulationOnPolicyRunner
-from mjlab.tasks.registry import register_mjlab_task
+from __future__ import annotations
 
-from .pick_cube_env_cfg import (
-    make_pick_cube_env_cfg,
-    pick_cube_ppo_runner_cfg,
-)
+from typing import Callable
 
-# The LeKiwi embodiment (arm + omni base) is registered once the base MJCF
-# exists; see docs/project-structure.md D4.
+from walkbaby.tasks.pick_cube import PickCubeEnv
 
-register_mjlab_task(
-    task_id="WalkBaby-PickCube-ArmOnly",
-    env_cfg=make_pick_cube_env_cfg(),
-    play_env_cfg=make_pick_cube_env_cfg(play=True),
-    rl_cfg=pick_cube_ppo_runner_cfg(),
-    runner_cls=ManipulationOnPolicyRunner,
-)
+TASK_ID = "WalkBaby-PickCube-ArmOnly"
+
+_TASKS: dict[str, Callable[..., PickCubeEnv]] = {
+    TASK_ID: PickCubeEnv,
+}
+
+
+def task_ids() -> tuple[str, ...]:
+    """Every registered task id."""
+    return tuple(_TASKS)
+
+
+def make_env(task_id: str, **kwargs) -> PickCubeEnv:
+    """Build one task's environment."""
+    assert task_id in _TASKS, f"unknown task {task_id!r}; known: {task_ids()}"
+    return _TASKS[task_id](**kwargs)

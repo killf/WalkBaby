@@ -1,10 +1,10 @@
 # WalkBaby Project Structure
 
-WalkBaby is a reinforcement-learning training repository for the LeKiwi mobile manipulator and its SO-101 follower arm. Engineering conventions follow `microduck_rl`. The training stack is **mjlab (MuJoCo Warp) + PPO**; deployment goes through **LeRobot's** robot drivers.
+WalkBaby is a reinforcement-learning training repository for the LeKiwi mobile manipulator and its SO-101 follower arm. Engineering conventions follow `microduck_rl`. The training stack is **plain MuJoCo + PyTorch**: physics is MuJoCo's own batched thread pool (`mujoco.batch`), PPO is implemented in this repository, and deployment goes through **LeRobot's** robot drivers.
 
-The `arm_only` embodiment of the first task is implemented under `src/walkbaby/` and registered as `WalkBaby-PickCube-ArmOnly`. The `lekiwi` embodiment, the ONNX export, the cluster submission and the deployment bridge are designed here but not implemented yet.
+The `arm_only` embodiment of the first task is implemented under `src/walkbaby/` and registered as `WalkBaby-PickCube-ArmOnly`. The `lekiwi` embodiment and the deployment bridge are designed here but not implemented yet.
 
-Task detail: [Task Design / Pick the Cube and Place It in the Box](task-design/pick-cube.md). Runtime, commands and robot interface: [Deployment Design / Training and Deployment](deployment-design/training-and-deployment.md).
+Task detail: [Task Design / Pick the Cube and Place It in the Box](task-design/pick-cube.md). Runtime, commands and robot interface: [Deployment Design / Training and Deployment](deployment-design/training-and-deployment.md). Network layout: [pick-cube-policy-architecture.drawio](pick-cube-policy-architecture.drawio).
 
 Annotation convention: **[confirmed]** backed by code, a file or a measurement; **[proposed]** this round's recommendation, awaiting the user's decision; **[open]** blocks implementation.
 
@@ -14,12 +14,12 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 | Item | Content |
 | --- | --- |
-| Embodiments | Two MJCF assemblies: `arm_only` (follower arm, base fixed on the table) and `lekiwi` (arm + three-wheel omni base). Both share one arm subtree |
+| Embodiments | `arm_only` (follower arm, base fixed on the table) is implemented. `lekiwi` (arm + three-wheel omni base) is designed, not implemented |
 | Task | Pick a 30 mm target cube off the table and place it into the box beside it, among coloured distractors |
-| Observation | Image (front + wrist cameras) plus joint state — the same shape LeRobot's ecosystem expects |
-| Training | mjlab 1.6.1, PPO, GPU-parallel simulation |
-| Deployment | LeRobot `so101_follower` / `lekiwi` drivers, `lerobot-rollout`, policy export |
-| Verification | Local model/geometry validation → GPU training → replay and success-rate statistics |
+| Observation | Wrist-camera image plus joint state — the shape LeRobot's ecosystem expects |
+| Training | MuJoCo `batch` physics on the CPU, PyTorch PPO on the GPU, no other framework |
+| Deployment | LeRobot `so101_follower` / `lekiwi` drivers, policy exported to ONNX |
+| Verification | Model/geometry invariants → local training → replay frames and success-rate statistics |
 
 ### 1.2 Out of scope
 
@@ -29,8 +29,8 @@ Assembly of bricks, placing the cube at a marked goal, real-robot bring-up, base
 
 | Asset | Source | License | Use |
 | --- | --- | --- | --- |
-| WalkBaby repository | this repository | Apache-2.0 | Currently `README.md`, `LICENSE`, `.gitignore` only |
-| `microduck_rl` | pollen-robotics | Apache-2.0 | Directory conventions, task registration, ONNX export, cloud submission, reward-design rules |
+| WalkBaby repository | this repository | Apache-2.0 | Training stack, task, docs |
+| `microduck_rl` | pollen-robotics | Apache-2.0 | Directory conventions, task registration, reward-design rules |
 | **Menagerie `robotstudio_so101`** | google-deepmind/mujoco_menagerie | Apache-2.0 | **Arm MJCF for both embodiments**; joint names are identical to LeRobot's `so101_follower` |
 | **LeRobot EnvHub `lerobot/so101-tabletop-mujoco`** | huggingface (HF Space) | Apache-2.0 | **Reference for scene layout, action/observation conventions and the grasp test protocol** |
 | LeKiwi URDF and meshes | LeKiwi repository | Apache-2.0 | Geometry source for the base, wheels and cameras |
@@ -40,18 +40,19 @@ Assembly of bricks, placing the cube at a marked goal, real-robot bring-up, base
 
 | Asset | Why it is dropped |
 | --- | --- |
-| `better-actuator-models` (BAM) | BAM pins `mjlab>=1.3,<1.4`, `mujoco-warp>=3.7,<3.8`, `warp-lang>=1.12,<1.13`. It cannot coexist with mjlab 1.6.1 (mujoco-warp 3.11, warp-lang 1.20). Its STS3215 identification results are reused as *parameters* instead — see [Task Design §2.4](task-design/pick-cube.md) |
+| `better-actuator-models` (BAM) | It pins `mjlab`, `mujoco-warp` and `warp-lang`, none of which are dependencies of this repository any more. Its STS3215 identification results are reused as *parameters* instead — see [Task Design §2.4](task-design/pick-cube.md) |
 | Menagerie `trs_so_arm100` | Joint names (`Rotation`, `Pitch`, …) do not match LeRobot's `so101_follower` (`shoulder_pan`, …), which would add a translation layer on the deployment bridge |
 
 ## 2. Directory tree
 
-Two uv projects live in one repository. The root project is the **training** side (mjlab, torch, warp); `deploy/` is the **deployment** side (LeRobot, onnxruntime) and has its own lock file, because the two run on different machines and have different dependency sets.
+One uv project: training only. The deployment side lives in LeRobot and consumes the exported ONNX file, so there is no second project in this repository.
 
 ```
 WalkBaby/
-├── pyproject.toml                    # training project: deps + mjlab.tasks entry point
+├── pyproject.toml                    # deps (mujoco, numpy), cuda/rocm/export extras,
+│                                     # train / play / list-envs entry points
 ├── uv.lock
-├── Dockerfile                        # CUDA 12.8 + uv, used for cluster training
+├── Dockerfile                        # CUDA + uv, used for cluster training
 ├── .dockerignore
 ├── AGENTS.md                         # conventions (ported from microduck_rl, adapted)
 ├── README.md
@@ -60,50 +61,53 @@ WalkBaby/
 ├── docs/
 │   ├── project-structure.md
 │   ├── task-design/pick-cube.md
-│   └── deployment-design/training-and-deployment.md
+│   ├── deployment-design/training-and-deployment.md
+│   └── pick-cube-policy-architecture.drawio
 ├── src/walkbaby/
+│   ├── sim/
+│   │   ├── scene.py                  # MjSpec assembly, solver options, render buckets
+│   │   ├── batch.py                  # SimBatch: name-resolved views over mujoco.batch
+│   │   └── render.py                 # tiled wrist-camera rendering with bucket culling
+│   ├── tasks/
+│   │   ├── __init__.py               # task registry: task_ids(), make_env()
+│   │   ├── mdp.py                    # ALL custom MDP functions, plain NumPy
+│   │   └── pick_cube.py              # tuned constants + PickCubeEnv
+│   ├── rl/
+│   │   ├── normalizer.py             # running observation statistics
+│   │   ├── vision.py                 # spatial-softmax CNN encoder
+│   │   ├── policy.py                 # actor and critic
+│   │   ├── ppo.py                    # rollout buffer, GAE, clipped update
+│   │   ├── runner.py                 # training loop, CSV log, checkpoints
+│   │   └── export.py                 # ONNX export of the actor
+│   ├── cli/                          # train, play, list-envs
 │   ├── robot/
 │   │   ├── so101/                    # Menagerie SO-101: MJCF + STL + LICENSE (Apache-2.0)
-│   │   ├── lekiwi/                   # base MJCF + meshes generated from the LeKiwi URDF
-│   │   ├── so101_constants.py        # arm EntityCfg, HOME pose, actuator cfg, joint regexes
-│   │   ├── lekiwi_constants.py       # base EntityCfg, wheel kinematics constants
-│   │   └── build_lekiwi_mjcf.py      # URDF -> MJCF for the base; runs at generation time only
-│   ├── tasks/
-│   │   ├── __init__.py               # register_mjlab_task(...) for every task id
-│   │   ├── mdp.py                    # ALL custom MDP functions, grouped by task
-│   │   └── pick_cube_env_cfg.py  # make_pick_cube_env_cfg(play, embodiment) + RlCfg
-├── deploy/                           # deployment project (own pyproject.toml + uv.lock)
-│   ├── pyproject.toml
-│   └── src/walkbaby_deploy/
-│       ├── policy.py                 # ONNX policy -> LeRobot observation/action contract
-│       └── rollout.py                # drive the sim robot or the real follower
-├── scripts/
-│   ├── check_model.py                # limits, masses, fingertip clearance, forward kinematics
-│   ├── submit_cluster.py             # kubectl apply the manifest named by WALKBABY_K8S_CFG
-│   └── play_latest.py
-└── tests/                            # CPU cfg invariants and mdp regression tests
+│   │   ├── so101_constants.py        # arm names, HOME pose, joint / geom / site patterns
+│   │   ├── workspace.py              # table, box, cubes: geometry constants and specs
+│   │   └── workspace.xml             # the table, the box and the scene cameras
+│   └── image.py                      # dependency-free PNG writer for replay frames
+└── tests/                            # CPU invariants: task, model, scene assembly
 ```
 
 ## 3. Module layering and dependency direction
 
-Dependencies point one way: `tasks` → `robot/*_constants` → `mjlab`.
+Dependencies point one way: `cli` → `rl` → `tasks` → `sim` → `robot/*_constants` → `mujoco`.
 
-- `robot/build_lekiwi_mjcf.py` runs at generation time only; the produced XML is committed, and the constants modules read XML rather than URDF.
-- `tests/` depends on `tasks` and `robot` only, and needs no GPU.
-- `scripts/` calls repository modules and is never imported from `src/`.
-- `deploy/` never imports `src/walkbaby/`, and `src/walkbaby/` never imports LeRobot. The ONNX file and the observation/action contract are the only interface between the two sides.
+- `mdp.py` is plain NumPy and imports nothing from `sim`, so every reward and termination can be tested without a simulation.
+- `tests/` depends on `tasks`, `sim` and `robot` only, and needs no GPU.
+- Nothing in `src/walkbaby/` imports LeRobot. The ONNX file and the observation/action contract are the only interface to the deployment side.
 
 ## 4. Shared versus per-embodiment differences
 
-| Item | `arm_only` | `lekiwi` |
+| Item | `arm_only` (implemented) | `lekiwi` (designed) |
 | --- | --- | --- |
-| Arm subtree | Identical: the six `robotstudio_so101` joints, same sites and collision geoms | Same |
+| Arm subtree | The six `robotstudio_so101` joints, same sites and collision geoms | Same |
 | Base | None; the arm base is bolted to the table | Three omni wheels + chassis body |
 | Action dimension | 6 (5 arm joints + gripper) | 9 (arm 6 + base velocity 3) |
-| Camera observations | front + wrist | front + wrist |
+| Camera observations | wrist | wrist |
 | Actuators | 6 STS3215 | 6 STS3215 + base velocity actuators |
 
-Observation layout is identical across the two embodiments: the base slot is zero-filled rather than removed, so one task definition and one training configuration serve both embodiments and the reserved input neurons never die permanently. This follows the same reasoning as `microduck_rl`'s 61-dimensional observation convention.
+The observation is split by role rather than by embodiment: the actor gets 18 numbers (joint position relative to HOME, joint velocity, previous action) and the wrist image; the critic gets the same 18 numbers plus the cube's position relative to the arm base. When `lekiwi` is added, the base command goes into its own slot in both vectors rather than being dropped, so one task definition serves both embodiments.
 
 ## 5. Configuration and test conventions
 
@@ -111,53 +115,54 @@ Observation layout is identical across the two embodiments: the base slot is zer
 
 | Variable | Purpose | Required |
 | --- | --- | --- |
-| `WANDB_API_KEY` | Training logs and checkpoint indexing | No |
-| `HF_TOKEN` | Pulling checkpoints / publishing to the Hub | Only when using Hub submission |
+| `MUJOCO_GL` | GL backend for the wrist camera: `glfw` on Windows, `egl` or `osmesa` on Linux | Yes, wherever rendering is used |
 | `CUDA_VISIBLE_DEVICES` | Selecting the training GPU | No |
 | `KUBECONFIG` | Path to the cluster config used for GPU job submission | Only for cluster training |
-| `WANDB_USERNAME` | wandb entity — rsl-rl reads the entity from this variable, not from `WANDB_ENTITY` | Only for wandb logging |
-| `WALKBABY_K8S_CFG` | Kubeconfig of the cluster that `scripts/submit_cluster.py` talks to | Only for cluster training |
 
-No second variable is introduced for a concern an existing one already covers. Secrets enter through Kubernetes Secrets, never through image layers or committed files.
+No second variable is introduced for a concern an existing one already covers. Secrets enter through Kubernetes Secrets, never through image layers or committed files. Training logs are local CSV files; no experiment tracker is configured.
 
 ### 5.2 Tests
 
-`uv run --with pytest pytest tests/` runs on CPU and locks these invariants:
+`uv run --extra <cuda|rocm> --with pytest pytest tests/` runs on CPU and locks these invariants:
 
-- Joint indices are resolved by name against the compiled model; no hard-coded numbers.
-- Observation and action dimensions match the embodiment table in §4.
-- Every penalty term's weighted value is ≤ 0 in the reward manager; self-negating functions take a positive weight.
-- Joint limits and the HOME pose lie inside the model's `range`.
-- The gripper's fingertip separation at the open limit exceeds the target object's width.
+- The control rate is exactly 30 Hz (`1/240` s × 8) and the episode is 300 steps.
+- The actor's observation does not change when the cube moves; the critic's does.
+- Every reward weight is positive, and every weighted penalty is ≤ 0.
+- Fingertip friction is written as an absolute value, so it cannot drift across resets.
+- Every solver option is set explicitly, since `MjSpec.attach` keeps the parent's.
+- Joints and actuators are addressed by name; the arm's visual geoms are spread over the render buckets so culling can work.
+- Joint limits, the HOME pose and the fingertip clearance of the arm model.
 
 ### 5.3 Invariants
 
 - Joint names follow LeRobot naming (`shoulder_pan`, …), so the simulated and real joint dictionaries align directly; observations, actions and rewards select joints by name.
-- Observation normalization is on, and the only export path is the runner's checkpoint save, which bakes the normalizer into the ONNX graph.
+- Observation normalization is on, and the only export path is `rl/export.py`, which bakes the normalizer and the `/255` image scaling into the ONNX graph.
 - The policy gets no action low-pass filter; training and deployment must match.
 - Domain randomization must not accumulate across resets.
-- Every training run checks that each penalty term's weighted value is ≤ 0 in wandb.
+- The actor never sees the cube pose; only the critic does.
+- On every run, every `reward/<penalty>` column in `logs/<experiment>/progress.csv` is ≤ 0.
 
 ## 6. First-release scenario
 
 One thread links entry point, data and result:
 
-1. `uv run python -m walkbaby.robot.build_lekiwi_mjcf` generates the base MJCF from the LeKiwi URDF.
-2. `uv run scripts/check_model.py` validates limits, masses, fingertip clearance and forward kinematics, and prints a report.
-3. `uv run --with pytest pytest tests/` passes the CPU configuration tests.
-4. `uv run train WalkBaby-PickCube-ArmOnly --env.scene.num-envs 4 --agent.max_iterations 2` smoke-tests shapes and NaN locally.
-5. Cluster training on a GPU virtual node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit the namespace, image and wandb key, then `uv run scripts/submit_cluster.py`.
-6. `uv run play <TASK> --wandb-run-path <...>` replays. There is no separate export step: `ManipulationOnPolicyRunner.save()` writes a sibling `<run>.onnx` next to every checkpoint, with the observation normalizer baked in and the joint/action metadata attached.
-7. `WalkBaby-PickCube-LeKiwi` reuses the same task definition with the base embodiment and its own base action term.
+1. `uv sync --extra rocm` creates the environment (or `--extra cuda` on an NVIDIA machine).
+2. `uv run --extra rocm --with pytest pytest tests/` passes the CPU invariants.
+3. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 64 --max-iterations 5 --num-steps-per-env 8` smoke-tests shapes, NaN and reward signs locally.
+4. `uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 256` trains; metrics land in `logs/walkbaby_pick_cube/progress.csv`, checkpoints next to it.
+5. `uv run --extra rocm play WalkBaby-PickCube-ArmOnly --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` replays the policy and writes the wrist frames as PNGs.
+6. `uv run --extra rocm --extra export train WalkBaby-PickCube-ArmOnly --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` writes the deployment artifact with the normalizer baked in.
+7. Cluster training on a GPU node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit namespace, image and scheduling, then `kubectl apply -f k8s.yaml`.
 
 ## 7. Open items
 
 | ID | Question | Blocks | Recommendation |
 | --- | --- | --- | --- |
-| D1 | Cluster access for GPU training | Steps 4–6 | The Job manifest and the submit script are in the repository; the local copy needs the namespace, image, log PVC and node affinity of the target cluster |
+| D1 | Cluster access for GPU training | Steps 4–6 | The Job manifest is in the repository; the local copy needs the namespace, image, log PVC and node affinity of the target cluster |
 | D2 | Real arm model: SO-ARM100 or SO-ARM101 | Calibration of the arm zero and direction | Assume SO-101; Menagerie `robotstudio_so101` is the SO-101 model and matches LeRobot's `so101_follower` naming. Confirm against the physical kit |
 | D3 | Target object and its placement | Task design | Settled: a 30 mm target cube on the table, placed into the box beside it. See [Task Design §3](task-design/pick-cube.md) |
-| D4 | Whether the first release ships `arm_only` only | Milestone order | Build both models and configurations from the start, but train `arm_only` first |
-| D8 | Camera resolution and frame rate for the policy | Observation configuration | Settled for the first version: 128×128 at 30 Hz for both cameras, read by mjlab's `SpatialSoftmaxCNNModel`. A 30 mm cube spans ~6 % of the frame height at 128 px and ~4 px at 64 px, so going lower loses the colour cue, while 480×640 would multiply the render cost of every environment |
+| D4 | Whether the first release ships `arm_only` only | Milestone order | Yes: `arm_only` is the only implemented embodiment |
+| D8 | Camera resolution and encoder for the policy | Observation configuration | Settled: the wrist camera at 128×96, average-pooled to 64×48 in front of a two-layer CNN with a spatial softmax. See [Task Design §4](task-design/pick-cube.md) |
 | D9 | Box size and position | Scene and the `place` reward | LeRobot's proportions (inner 90 mm, rim 35 mm) work for a 30 mm cube; keep the box fixed in the first release |
 | D10 | The cube's real mass and material | Grasp force and DR ranges | Measure before training |
+| D11 | Re-run the scripted pick-and-place on the migrated stack | [Task Design §3.3](task-design/pick-cube.md) | The measurements were taken on the pre-migration environment; the scene, the control rate and the contact sensors are unchanged, but the replay has not been repeated |

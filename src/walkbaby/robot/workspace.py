@@ -1,8 +1,8 @@
 """Workspace: the table, the box beside the target, the scene cameras and the cubes.
 
-The table, the box and both scene cameras live in one fixed entity so that
-mjlab's mocap wrapper places them per environment. The cubes are separate
-floating entities, because the task randomizes their pose on every reset.
+The table, the box and both scene cameras live in one fixed body, attached to
+the scene with the prefix ``workspace/``. The cubes are separate free-floating
+bodies, because the task randomizes their pose on every reset.
 """
 
 from pathlib import Path
@@ -12,9 +12,15 @@ import mujoco
 WORKSPACE_XML: Path = Path(__file__).parent / "workspace.xml"
 assert WORKSPACE_XML.exists(), f"missing workspace model: {WORKSPACE_XML}"
 
+ENTITY_PREFIX = "workspace"
+"""Prefix the workspace's elements carry in the assembled scene."""
+
+WORKSPACE_BODY = "workspace"
+"""The body that holds the table, the box and the two scene cameras."""
+
 ##
-# Geometry. The table surface is the plane the arm stands on; the floor
-# (mjlab's plane terrain) sits TABLE_HEIGHT below it.
+# Geometry. The table surface is the plane the arm stands on; the floor plane
+# sits TABLE_HEIGHT below it.
 ##
 
 TABLE_HEIGHT = 0.75
@@ -53,6 +59,10 @@ CUBE_COLORS: dict[str, tuple[float, float, float, float]] = {
 
 TARGET_CUBE = "target_cube"
 DISTRACTOR_CUBES: tuple[str, ...] = ("green_cube", "blue_cube", "yellow_cube")
+ALL_CUBES: tuple[str, ...] = (TARGET_CUBE, *DISTRACTOR_CUBES)
+
+CUBE_BODY = "cube"
+"""The body name every cube spec uses; the scene prefixes it with the cube's name."""
 
 # Distractor spawns, kept clear of the target, the box and the arm's swing.
 DISTRACTOR_SPAWNS: dict[str, tuple[float, float]] = {
@@ -61,23 +71,14 @@ DISTRACTOR_SPAWNS: dict[str, tuple[float, float]] = {
     "yellow_cube": (0.32, -0.20),
 }
 
+CUBE_SPAWNS: dict[str, tuple[float, float]] = {
+    TARGET_CUBE: CUBE_SPAWN,
+    **DISTRACTOR_SPAWNS,
+}
+
 
 def get_spec() -> mujoco.MjSpec:
     return mujoco.MjSpec.from_file(str(WORKSPACE_XML))
-
-
-def get_workspace_cfg():
-    """Fixed entity: table, box and the two scene cameras.
-
-    mjlab is imported here for the same reason as in so101_constants: a
-    module-level import would make importing the robot modules circular.
-    """
-    from mjlab.entity import EntityCfg
-
-    return EntityCfg(
-        init_state=EntityCfg.InitialStateCfg(pos=(0.0, 0.0, TABLE_HEIGHT)),
-        spec_fn=get_spec,
-    )
 
 
 def get_cube_spec(
@@ -85,10 +86,9 @@ def get_cube_spec(
     size: float = CUBE_SIZE,
     mass: float = CUBE_MASS,
 ) -> mujoco.MjSpec:
-    """Free-floating cube. The body is named ``cube`` so contact selectors can
-    address it as ``ContactMatch(mode="body", pattern="cube", entity=...)``."""
+    """Free-floating cube. Its body is named ``cube`` and its geom ``cube_geom``."""
     spec = mujoco.MjSpec()
-    body = spec.worldbody.add_body(name="cube")
+    body = spec.worldbody.add_body(name=CUBE_BODY)
     body.add_freejoint(name="cube_joint")
     body.add_geom(
         name="cube_geom",
@@ -102,13 +102,22 @@ def get_cube_spec(
     return spec
 
 
-def get_cube_cfg(name: str, spawn: tuple[float, float]):
-    """Floating cube entity resting on the table at ``spawn``."""
-    from mjlab.entity import EntityCfg
+def cube_spawn_pos(cube: str) -> tuple[float, float, float]:
+    """World position a cube rests at when it is spawned at its default spot."""
+    x, y = CUBE_SPAWNS[cube]
+    return (x, y, TABLE_HEIGHT + CUBE_SIZE / 2.0)
 
-    return EntityCfg(
-        init_state=EntityCfg.InitialStateCfg(
-            pos=(spawn[0], spawn[1], TABLE_HEIGHT + CUBE_SIZE / 2.0)
-        ),
-        spec_fn=lambda: get_cube_spec(CUBE_COLORS[name]),
-    )
+
+def name(element: str) -> str:
+    """The workspace's element name as it appears in the assembled scene."""
+    return f"{ENTITY_PREFIX}/{element}"
+
+
+def cube_body_name(cube: str) -> str:
+    """A cube's body name in the assembled scene."""
+    return f"{cube}/{CUBE_BODY}"
+
+
+def cube_geom_name(cube: str) -> str:
+    """A cube's geom name in the assembled scene."""
+    return f"{cube}/cube_geom"

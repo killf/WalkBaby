@@ -8,7 +8,7 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 **[confirmed]** The policy starts from a home pose, finds the target cube among coloured distractors on the table, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
 
-**Success criterion**: the cube's centre lies inside the box's inner footprint and below the rim top, and stays there for 0.5 s. Reaching the criterion terminates the episode and pays a one-time bonus. The first version terminates as soon as the cube is inside, without the 0.5 s hold.
+**Success criterion**: the cube's centre lies inside the box's inner footprint and below the rim top. Meeting the criterion terminates the episode and pays the `success` bonus on that step. The 0.5 s hold is not implemented in the first version.
 
 Out of scope: several target cubes, stacking, snapping bricks together.
 
@@ -31,13 +31,13 @@ Because the target is identified by **colour**, the policy must use the camera; 
 
 **[confirmed]** Masses: total model 0.6454 kg; arm links 0.4850 kg (`shoulder` 0.100, `upper_arm` 0.103, `lower_arm` 0.104, `wrist` 0.079, `gripper` 0.087, `moving_jaw` 0.012). The LeKiwi URDF claims 5.208 kg for the arm subtree and 17.324 kg for the whole robot — an order of magnitude more than the manufacturer geometry implies — so **the URDF masses are not used as the arm's inertial reference**.
 
-**[confirmed]** The model already carries an STS3215 servo model in its `sts3215` default class: `damping=0.60`, `frictionloss=0.052`, `armature=0.028`, `position kp=998.22 kv=2.731`, `forcerange ±2.94 N·m`. The servo is therefore a PD with force saturation, not pure proportional: `gainprm[0]` is `kp`, and the velocity gain sits in `biasprm[2] = -kv`. The export metadata reads `joint_stiffness = 998.22` and `joint_damping = 2.731`.
+**[confirmed]** The model already carries an STS3215 servo model in its `sts3215` default class: `damping=0.60`, `frictionloss=0.052`, `armature=0.028`, `position kp=998.22 kv=2.731`, `forcerange ±2.94 N·m`. The servo is therefore a PD with force saturation, not pure proportional: `gainprm[0]` is `kp`, and the velocity gain sits in `biasprm[2] = -kv`.
 
 ### 2.2 Base — LeKiwi
 
-`lekiwi` adds the LeKiwi chassis, three omni wheels (`base_left_wheel`, `base_back_wheel`, `base_right_wheel`) and the two camera mounts. The base MJCF is generated from the LeKiwi URDF by `robot/build_lekiwi_mjcf.py`, with collision geometry reduced to primitives and mesh visuals decimated.
+`lekiwi` is designed, not implemented. It adds the LeKiwi chassis, three omni wheels (`base_left_wheel`, `base_back_wheel`, `base_right_wheel`) and the two camera mounts. The base MJCF would be generated from the LeKiwi URDF, with collision geometry reduced to primitives and mesh visuals decimated.
 
-**[confirmed]** The URDF declares all nine joints as `continuous` with no limits, and all 45 collision bodies as meshes (a single omni-wheel STL is ≈ 15.7 MB). Both are corrected during conversion: the six arm joints take the limits above, the wheels stay continuous, and collisions become primitives.
+**[confirmed]** The URDF declares all nine joints as `continuous` with no limits, and all 45 collision bodies as meshes (a single omni-wheel STL is ≈ 15.7 MB). Both would have to be corrected during conversion: the six arm joints take the limits above, the wheels stay continuous, and collisions become primitives.
 
 ### 2.3 Corrections that remain open
 
@@ -49,11 +49,11 @@ Because the target is identified by **colour**, the policy must use the camera; 
 | M4 | Wrist and gripper axis conventions differ between sources | LeKiwi URDF `arm_wrist_roll` axis (0, 0.4226, −0.9063), `arm_gripper` (0, −0.9063, −0.4226); the official URDF uses (0, 1, 0) and (0, 0, 1) | Do not copy axes: verify the opening direction and the zero pose against the physical arm and LeRobot's calibration |
 | M5 | Base inertias to be measured | — | Scale the chassis and wheels to weighed values before training |
 
-### 2.4 Actuators — no BAM
+### 2.4 Actuators — the model's own STS3215
 
-**[confirmed]** `better-actuator-models` is dropped: its `mjlab` extra pins `mjlab>=1.3,<1.4`, `mujoco-warp>=3.7,<3.8` and `warp-lang>=1.12,<1.13`, none of which coexist with mjlab 1.6.1 (mujoco-warp 3.11, warp-lang 1.20).
+**[confirmed]** The task drives the arm model's own XML actuators, one per joint, named `robot/<joint>`. They are position servos with the STS3215 gains of §2.1, and every one of them is `ctrllimited`. No DC-motor model is layered on top.
 
-**[proposed]** Use mjlab 1.6.1's built-in `BuiltinDcMotorActuatorCfg` (native MuJoCo `<dcmotor>`), seeded with the STS3215 identification results BAM already publishes for `feetech_sts3215_7_4V` / `m6`:
+**[proposed]** A later fidelity upgrade can replace them with a motor model seeded with the parameters `better-actuator-models` publishes for `feetech_sts3215_7_4V` / `m6`. BAM itself is not a dependency — it pins `mjlab`, `mujoco-warp` and `warp-lang`, none of which this repository uses.
 
 | Parameter | BAM value |
 | --- | --- |
@@ -69,19 +69,19 @@ These values are consistent with Menagerie's `frictionloss=0.052` and `armature=
 
 ### 2.5 Penalty sign convention
 
-**[confirmed]** In mjlab 1.6.1, `manipulation_mdp.joint_velocity_hinge_penalty` returns `(excess**2).sum(dim=-1)`, which is **≥ 0**, although its docstring says "Returns a negative penalty". The weight must therefore be **negative**, exactly as in the `lift_cube` template. `mdp.action_rate_l2`, `mdp.action_acc_l2`, `mdp.joint_pos_limits`, `mdp.joint_torques_l2` and `mdp.joint_vel_l2` also return ≥ 0 and take negative weights.
+**[confirmed]** Every cost function in `tasks/mdp.py` returns a value **≤ 0** and takes a **positive** weight; every reward returns ≥ 0 and also takes a positive weight. `REWARD_WEIGHTS` therefore contains no negative numbers, and a sign error cannot double-negate a penalty into a reward for the violation. `tests/test_pick_cube.py` asserts both halves: all weights positive, and the weighted penalties non-positive on a real step.
 
-A penalty function written in this repository that returns ≤ 0 takes a **positive** weight instead. The check that settles it either way: on every run, every `Episode_Reward/<penalty>` in wandb must be ≤ 0.
+The check that settles it at run time: on every run, every `reward/<penalty>` column in `logs/<experiment>/progress.csv` must be ≤ 0.
 
 ## 3. Object and scene
 
 ### 3.1 The target, the distractors and the box
 
-**[confirmed]** The target is a **30 mm cube**, on the table. Its mass must be measured; the validation runs used 10 g, the mass LeRobot gives its 30 mm wooden cube.
+**[confirmed]** The target is a **30 mm cube**, on the table, 10 g — the mass LeRobot gives its 30 mm wooden cube. The real one must be measured.
 
 - Distractors: green, blue and yellow cubes of the same size, elsewhere on the table.
 - Box: inner 90 mm, rim 35 mm above a 4 mm floor, 4 mm walls — LeRobot's proportions. It sits beside the target, and the release happens above the rim, so the jaws never enter the box.
-- Table: flat surface; the cube's initial pose is randomised within a fixed range.
+- Table: flat surface at 0.75 m above the floor plane; the cube's initial pose is randomised within a fixed range.
 
 ### 3.2 Measured grasp geometry
 
@@ -114,61 +114,67 @@ Full cycle in simulation: solve a grasp pose with the pinch point on the cube �
 
 **[confirmed]** At 16 and 18 mm the jaws touch the cube but close past it: the pinch angle is at or near full closure, so only the two fingertip spheres (radius 0.75 mm) touch, and the cube is squeezed out sideways. From 20 mm upward the jaws stop on the cube with several degrees of travel left, the flat pads engage, and the cube is carried and released into the box. **The 30 mm target sits comfortably inside the working range.**
 
-**[confirmed]** The pick-and-place was then replayed **inside the registered mjlab environment** (`WalkBaby-PickCube-ArmOnly`, 240 Hz physics, 30 Hz policy) with a hand-solved trajectory instead of a policy: the cube is grasped, lifted to about 81 mm, carried over the box and released, and the `success` termination fires. The hand-scripted descent is not clean — the jaws clip the cube on the way down, so it is pushed into the table and turns about 10° while closing — which is the part the policy is expected to learn. The table above was measured on a standalone MuJoCo scene at 210 Hz with a cube carrying `solref="0.01 1" priority="1"`; the repository's cube has neither, and both setups grasp and place the 30 mm cube.
+**[confirmed, measured before the migration]** The pick-and-place was then replayed inside the registered environment (`WalkBaby-PickCube-ArmOnly`, 240 Hz physics, 30 Hz policy) with a hand-solved trajectory instead of a policy: the cube is grasped, lifted to about 81 mm, carried over the box and released, and the `success` termination fires. The hand-scripted descent is not clean — the jaws clip the cube on the way down, so it is pushed into the table and turns about 10° while closing — which is the part the policy is expected to learn. The table above was measured on a standalone MuJoCo scene at 210 Hz with a cube carrying `solref="0.01 1" priority="1"`; the repository's cube has neither, and both setups grasp and place the 30 mm cube.
+
+**[open] D11** That replay ran on the previous, mjlab-based environment. The scene, the 30 Hz control rate and the contact sensors are the same in the current stack, and `tests/` locks the fingertip clearance, but the scripted cycle has not been repeated since the migration.
 
 ### 3.4 Cameras
 
-**[confirmed]** LeRobot's reference environment ships a `front` camera (480×640) and the arm's own `wrist_cam`, both driven at 30 Hz. The Menagerie model already contains the `wrist_cam`; the front camera is added by the scene file, as in `so101_tabletop.xml`.
+**[confirmed]** The arm model carries `wrist_cam`, and the workspace adds a `front` and a `top` camera. The policy renders **only the wrist camera**, at 128×96 — the 3:4 aspect of the real wrist camera (480×640) — because the gripper and the table in front of it are what the policy needs to see, and every extra camera multiplies the render cost of every environment.
 
 ## 4. Observation
 
-**[proposed]** The policy observes images plus joint state, matching LeRobot's conventions so the same policy can be evaluated on the sim robot and driven on the real one:
+**[confirmed]** The policy observes the wrist image plus joint state, matching LeRobot's conventions so the same policy can be evaluated on the sim robot and driven on the real one:
 
 | Observation | Shape | Source |
 | --- | --- | --- |
-| `observation.images.front` | 128×128×3 float | Front camera |
-| `observation.images.wrist` | 128×128×3 float | Wrist camera |
-| `observation.state` | 6 (arm only) / 9 (lekiwi) float32 | Joint positions relative to the HOME pose for the arm; base velocity for the chassis |
+| `actor` | 18 float32 | Joint positions relative to HOME (6), joint velocities (6), previous action (6) |
+| `critic` | 21 float32 | The actor's 18 without noise, plus the cube's position relative to the arm base (3) |
+| `camera` | 128×96×3 uint8 | Wrist camera |
 
-The base slot in `observation.state` is zero-filled in `arm_only` rather than removed, so both embodiments share one observation layout.
+The cube pose is privileged: it is in the critic's vector and never in the actor's, so the actor has to look at the image to find the target. `tests/test_pick_cube.py` asserts that moving the cube leaves the actor's observation unchanged.
 
-The first version runs both cameras at **128×128**: a 30 mm cube seen from the front camera at ~0.39 m spans about 6 % of the image height, so at 64 px it would be ~4 px and its colour unreadable, while 480×640 would multiply the rendering cost for every environment. The deployment adapter resizes the real camera frames to the same 128×128 before feeding the policy.
+In training the actor's proprioception gets uniform noise (±0.01 rad, ±1.5 rad/s); `play` mode disables it.
 
-**[open] D8** The image encoder is settled for the first version: mjlab's `mjlab.rl.spatial_softmax:SpatialSoftmaxCNNModel` with a two-layer CNN and spatial softmax, fed by an independent `camera` observation group mapped into both actor and critic. Whether a larger encoder or a higher resolution pays for its cost is still open.
+**[confirmed] D8, settled** The encoder is `rl/vision.py`: two convolutions (3→16 k5 s2, 16→32 k3 s2, ELU) read out by a spatial softmax, which turns each feature map into the expected position of its activation. The image is average-pooled 2× to 64×48 before the convolutions, because MIOpen's dense-convolution backward pass is pathologically slow on the local AMD GPU (gfx1151) and the cost scales with the pixel count: one PPO update at 256 environments × 24 steps drops from 62 s to 24 s. A 30 mm cube still spans ~9 px at 64×48, which is enough to read its colour. The encoder is duplicated: actor and critic each own one, and the weights are not shared.
+
+The deployment adapter resizes the real camera frames to the same 128×96 and feeds them as raw `[0, 255]` bytes; the `/255` scaling and the observation normalizer are inside the exported graph.
 
 ## 5. Action
 
-**[proposed]** Absolute joint position targets, in the units LeRobot uses.
+**[confirmed]** Absolute joint position targets, in the units LeRobot uses.
 
 | Action item | Dim | Form | Notes |
 | --- | --- | --- | --- |
-| `joint_pos` | 6 | Absolute joint position target, radians | One `JointPositionActionCfg` over all six joints, `scale=0.5` around the HOME pose, exactly like mjlab's `lift_cube` template. mjlab's ONNX metadata builder looks the action term up by the name `joint_pos`, so it must stay a single term |
-| `base_vel` | 3 | Body velocity command (vx, vy, ω) | `lekiwi` only |
+| `joint_pos` | 6 | `ctrl = HOME + 0.5 · a`, radians | One term over all six joints; the policy outputs `a`, the environment adds the HOME pose and the scale |
+| `base_vel` | 3 | Body velocity command (vx, vy, ω) | `lekiwi` only, not implemented |
 
-Action dimension is 6 or 9 depending on the embodiment. The action semantics match LeRobot's `so101-joint-degrees-v1` (`semantics` in `LEROBOT_SIM`), so deployment is a direct pass-through to `send_action({"shoulder_pan.pos": …, …})` with the degree conversion done in the adapter.
+The exported ONNX therefore emits `a`, not joint angles: the deployment side must apply the same `HOME + 0.5 · a` mapping, or the arm will not move the way the policy intends.
+
+The action semantics match LeRobot's `so101-joint-degrees-v1` (`semantics` in `LEROBOT_SIM`), so deployment is a direct pass-through to `send_action({"shoulder_pan.pos": …, …})` with the degree conversion done in the adapter.
 
 Control rate: **30 Hz**, matching LeRobot's environment and the real driver's 30 Hz ceiling. Simulation timestep 1/240 s with `decimation=8` gives exactly 30 Hz, so training and deployment share one rate and no resampling is needed. (The model's own `<option>` is 0.005 s, which cannot divide 1/30 into an integer number of substeps: 0.005 × 6 would be 33.3 Hz.)
 
 ## 6. Reward
 
-The skeleton follows mjlab's manipulation template (`staged_position_reward` plus `bring_object_reward`), extended with a grasp gate, a placement term and a completion bonus.
+The skeleton follows the staged reach → grasp → lift → place structure, with hard state-based gates.
 
 | Reward term | Weight | Form | Basis |
 | --- | --- | --- | --- |
-| `reach` | +1.0 | Gaussian on the grasp-site-to-cube distance, `std=0.10` | mjlab template |
-| `grasp` | +0.5 | Any contact between the gripper subtree and the target cube | Makes "push the cube along" worthless |
-| `lift` | +1.0 | Gaussian on the cube's height, `std=0.05`, gated on `grasp` | mjlab template plus gate |
-| `place` | +1.0 | Gaussian on the cube's distance to the box centre, gated on `grasp` | New; the second half of the task |
-| `success` | +10.0 | One-time bonus on the §1 criterion | Completion definition |
-| `action_rate_l2` | −0.01 | Action change rate | Smoothness |
-| `joint_pos_limits` | −10.0 | Joints near their limits | mjlab template |
-| `joint_vel_hinge` | −0.01 → −1.0 | Joint speed over the limit | Negative weight: the function returns ≥ 0 (§2.5) |
+| `reach` | +1.0 | `exp(−d²/σ²)` on the grasp-site-to-cube distance, `σ=0.10` | Staged approach |
+| `grasp` | +0.5 | 1.0 while any gripper-subtree body touches the target cube | Makes "push the cube along" worthless |
+| `lift` | +1.0 | `exp(−h²/σ²)` on the cube's height above the table, `σ=0.05`, gated on `grasp` | Lift, not slide |
+| `place` | +1.0 | `exp(−d²/σ²)` on the cube's distance to the goal point in the box, `σ=0.08`, gated on `grasp` | The second half of the task |
+| `success` | +10.0 | 1.0 on the step the §1 criterion is met | The episode ends on that step |
+| `action_rate` | +0.01 | −‖a − a_prev‖² | Smoothness; a cost, so the weighted value is ≤ 0 |
+| `joint_pos_limits` | +10.0 | −Σ distance past the joint range | A cost |
+| `joint_vel_hinge` | +0.01 → +1.0 | −Σ joint speed over 2.0 rad/s | A cost; the weight follows `JOINT_VEL_CURRICULUM` |
 
 The `microduck_rl` reward rules apply:
 
 - A positive reward must not be gated on a bad state, so the policy cannot settle into the cheapest acceptable pose.
 - Arrival rewards must be rate-limited or staged, so that arriving early does not pay every step.
-- Each penalty term's weighted value must be ≤ 0 in wandb; check every run.
+- Each penalty term's weighted value must be ≤ 0 in `progress.csv`; check every run.
 - Smoothness penalties are increased only after the skill is learned; the curriculum starts near zero.
 
 ## 7. Terminations
@@ -177,9 +183,11 @@ The `microduck_rl` reward rules apply:
 | --- | --- |
 | `time_out` | Episode length limit, 10 s at 30 Hz (300 steps) |
 | `success` | §1 criterion met |
-| `cube_dropped` | The cube falls below the table surface or leaves the workspace |
+| `cube_dropped` | The cube falls below the table surface |
 | `ee_workspace_collision` | Contact force between the gripper subtree and the workspace (table and box) exceeds 10 N |
-| `nan` | Non-finite physics state, via mjlab's `nan_detection` |
+| `nan` | Non-finite physics state |
+
+`step()` returns the per-condition booleans as its fifth value, and the runner writes their counts to `terminated/<cause>` in `progress.csv`. An untrained policy ends most of its episodes on `ee_workspace_collision` within a few steps, which makes the mean episode length look alarmingly short; that is the arm being thrown at the table, not a bug.
 
 ## 8. Curriculum
 
@@ -193,36 +201,37 @@ The `microduck_rl` reward rules apply:
 
 Stage boundaries are set against capabilities the policy has already learned. If a metric drops exactly at a boundary, the pacing is wrong: lengthen the stage or defer the change.
 
-The first version implements only the `joint_vel_hinge` weight schedule (−0.01 → −0.1 → −1.0, switching at 500 and 1000 iterations). The cube pose is randomised from the first step (±30 mm in x and y, ±0.35 rad yaw) instead of being staged, so S1–S5 are not separate stages yet.
+The first version implements only the `joint_vel_hinge` weight schedule (0.01 → 0.1 → 1.0, switching at 500 and 1000 iterations). The cube pose is randomised from the first step (±30 mm in x and y, ±0.35 rad yaw) instead of being staged, so S1–S5 are not separate stages yet.
 
 ## 9. Domain randomization
 
 | Object | Parameter | Range | Notes |
 | --- | --- | --- | --- |
-| Cube | Position, orientation | Curriculum-controlled | |
-| Cube | Mass | ±20% | |
-| Cube | Size tolerance | ±0.1 mm | |
-| Distractors | Position, colour | Randomised | Colour must never coincide with the target's |
-| Fingertip | Sliding friction | 0.3 – 1.5 | mjlab template values |
-| Fingertip | Torsional friction | 1e-4 – 2e-2 | Log-uniform |
-| Fingertip | Rolling friction | 1e-5 – 5e-3 | Log-uniform |
+| Cube | Position, orientation | ±30 mm, ±0.35 rad yaw | Implemented, every reset |
+| Distractors | Position, orientation | ±40 mm, full yaw | Implemented, every reset |
+| Cube | Mass | ±20% | Designed, not implemented |
+| Cube | Size tolerance | ±0.1 mm | Designed, not implemented |
+| Distractors | Colour | Fixed per cube | The target's colour must never coincide with a distractor's |
+| Fingertip | Sliding friction | 0.3 – 1.5 | Implemented |
+| Fingertip | Torsional friction | 1e-4 – 2e-2 | Implemented, log-uniform |
+| Fingertip | Rolling friction | 1e-5 – 5e-3 | Implemented, log-uniform |
+| Observations | Joint position / velocity noise | ±0.01 rad, ±1.5 rad/s | Implemented, actor only |
 | Table | Sliding friction | **[open]** | |
-| Actuator | Supply voltage | Real battery range | `BuiltinDcMotorActuatorCfg` voltage limit |
+| Actuator | Supply voltage | Real battery range | Needs the motor model of §2.4 |
 | Actuator | Command delay | Measured on the real kit | |
 | Observations | Camera noise, lighting, image jitter | | Must not hide the target's colour |
 
-No randomization may accumulate across resets.
-
-Wired up in the first version: cube pose, distractor pose, and the three fingertip friction terms (as `startup` events with `operation="abs"`, so they cannot accumulate). The remaining rows are designed but not implemented.
+No randomization may accumulate across resets. The fingertip friction is written through `SimBatch.expand("geom_friction")` as an absolute value per environment, which cannot drift; `tests/test_pick_cube.py` resets twice and asserts the values are unchanged.
 
 ## 10. Acceptance
 
 | Level | Evidence | Criterion |
 | --- | --- | --- |
-| Model | `scripts/check_model.py` report | M1–M5 resolved; fingertip separation at the open limit exceeds the target width |
-| Geometry | Pick-and-place script | A 30 mm cube is grasped, carried and released into the box in simulation (§3.3) |
-| Configuration | CPU unit tests | Observation and action dimensions, joint indices, reward signs, limits, fingertip clearance |
-| Training smoke | 64 envs × 5 iterations | No NaN, every reward term computable, ONNX exportable |
+| Model | `tests/test_so101_model.py` | M1–M5 resolved; fingertip separation at the open limit exceeds the target width |
+| Geometry | Pick-and-place script | A 30 mm cube is grasped, carried and released into the box in simulation (§3.3); to be repeated on the current stack (D11) |
+| Configuration | CPU unit tests | Control rate, observation split, reward signs, DR non-accumulation, scene options, name-based addressing |
+| Training smoke | 64 envs × 5 iterations | No NaN, every reward term computable, every penalty ≤ 0, checkpoints written |
+| Export | `--export-onnx` | The ONNX graph takes `state (batch, 18)` and `image (batch, 128, 96, 3)` and emits `action (batch, 6)`, with the normalizer inside |
 | Task | Success-rate curve | Fixed-pose and randomised-pose success rates reach the agreed baseline (**[open] D6**) |
 
 Report actual rollout behaviour, not "it works".
@@ -233,6 +242,8 @@ Report actual rollout behaviour, not "it works".
 | --- | --- | --- |
 | D2 | Real arm: SO-ARM100 or SO-ARM101 | M4 calibration, HOME pose, limit directions |
 | D6 | Success-rate acceptance baseline | §10 |
-| D8 | Observation encoder and image resolution | §4, the training compute budget |
 | D9 | Box size and position; whether the box is fixed or randomised | §3.1, the `place` reward and the success criterion |
 | D10 | The cube's real mass and material | §3.1, the grasp force and the DR ranges |
+| D11 | Re-run the scripted pick-and-place on the current stack | §3.3, §10 |
+
+D8 (observation encoder and image resolution) is settled in §4.

@@ -1,157 +1,95 @@
-"""Custom MDP functions for the pick-and-place task.
+"""MDP functions for the pick-and-place task.
 
-Everything the task needs beyond mjlab's stock terms lives here, grouped by
-role. Sign convention: functions whose name ends in ``_penalty`` return a value
-<= 0 and take a POSITIVE weight; every other function returns >= 0 and takes a
-NEGATIVE weight when it is a cost. On every run, each ``Episode_Reward/<term>``
-in wandb must be <= 0 for the penalties.
+Every function here is plain NumPy over a batch of environments, so it can be
+tested without a simulation.
+
+Sign convention: a function whose name ends in ``_penalty`` or ``_cost`` returns
+a value <= 0 and takes a POSITIVE weight; every other function returns >= 0 and
+takes a positive weight too. The weighted value of a penalty is therefore <= 0
+by construction, and on every run each logged penalty term must be <= 0.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import numpy as np
 
-import torch
-
-from mjlab.entity import Entity
-from mjlab.managers.scene_entity_config import SceneEntityCfg
-
-if TYPE_CHECKING:
-    from mjlab.envs import ManagerBasedRlEnv
-
-_DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
 ##
 # Observations.
 ##
 
 
-def object_pos_in_base(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    base_pos: tuple[float, float, float],
-) -> torch.Tensor:
-    """Object position relative to the arm's base, in the env frame.
+def joint_pos_rel(qpos: np.ndarray, addresses: np.ndarray, home: np.ndarray) -> np.ndarray:
+    """Joint positions relative to the HOME pose, ``(n, njoint)``."""
+    return qpos[:, addresses] - home
 
-    ``base_pos`` is the arm base in the env frame. The base is axis-aligned with
-    the env frame, so no rotation is applied. Privileged: critic only.
-    """
-    obj: Entity = env.scene[object_name]
-    base_w = env.scene.env_origins + torch.tensor(
-        base_pos, device=env.device, dtype=torch.float32
-    )
-    return obj.data.root_link_pos_w - base_w
+
+def joint_vel(qvel: np.ndarray, addresses: np.ndarray) -> np.ndarray:
+    """Joint velocities, ``(n, njoint)``."""
+    return qvel[:, addresses]
 
 
 ##
-# Rewards. All of these return >= 0 and take positive weights.
+# Rewards. All of these return >= 0.
 ##
 
 
-def reach_object_reward(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    std: float,
-    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> torch.Tensor:
-    """Gaussian kernel on the distance from the grasp site to the object."""
-    robot: Entity = env.scene[asset_cfg.name]
-    obj: Entity = env.scene[object_name]
-    ee_pos_w = robot.data.site_pos_w[:, asset_cfg.site_ids].squeeze(1)
-    error = torch.sum(torch.square(obj.data.root_link_pos_w - ee_pos_w), dim=-1)
-    return torch.exp(-error / std**2)
+def reach_reward(
+    site_pos: np.ndarray, cube_pos: np.ndarray, std: float
+) -> np.ndarray:
+    """Gaussian kernel on the distance from the grasp site to the cube."""
+    error = np.sum(np.square(cube_pos - site_pos), axis=-1)
+    return np.exp(-error / std**2)
 
 
-def grasp_reward(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
-    """1.0 while the gripper is in contact with the target cube.
+def grasp_reward(found: np.ndarray) -> np.ndarray:
+    """1.0 while the gripper touches the target cube.
 
-    The sensor data may carry a history dimension, so everything after the
-    environment axis is flattened before the reduction.
+    ``found`` is ``(n, nsensors)``; any sensor seeing a contact counts.
     """
-    sensor = env.scene[sensor_name]
-    found = sensor.data.found
-    return found.reshape(found.shape[0], -1).any(dim=-1).float()
+    return found.any(axis=-1).astype(np.float64)
 
 
 def lift_reward(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    sensor_name: str,
-    table_height: float,
-    std: float,
-) -> torch.Tensor:
+    cube_height: np.ndarray, grasp: np.ndarray, std: float
+) -> np.ndarray:
     """Gaussian on the cube's height above the table, gated on the grasp.
 
     Without the gate the policy is paid for pushing the cube along the table,
     which is not a lift.
     """
-    obj: Entity = env.scene[object_name]
-    height = obj.data.root_link_pos_w[:, 2] - table_height
-    return torch.exp(-torch.square(height) / std**2) * grasp_reward(env, sensor_name)
+    return np.exp(-np.square(cube_height) / std**2) * grasp
 
 
 def place_reward(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    sensor_name: str,
-    goal_pos: tuple[float, float, float],
-    std: float,
-) -> torch.Tensor:
-    """Gaussian on the cube's distance to the goal point, gated on the grasp.
-
-    ``goal_pos`` is in the env frame, so every environment gets its own goal.
-    """
-    obj: Entity = env.scene[object_name]
-    goal_w = env.scene.env_origins + torch.tensor(
-        goal_pos, device=env.device, dtype=torch.float32
-    )
-    error = torch.sum(torch.square(obj.data.root_link_pos_w - goal_w), dim=-1)
-    return torch.exp(-error / std**2) * grasp_reward(env, sensor_name)
+    cube_pos: np.ndarray, goal_pos: np.ndarray, grasp: np.ndarray, std: float
+) -> np.ndarray:
+    """Gaussian on the cube's distance to the goal point, gated on the grasp."""
+    error = np.sum(np.square(cube_pos - goal_pos), axis=-1)
+    return np.exp(-error / std**2) * grasp
 
 
 def in_box(
-    env: ManagerBasedRlEnv,
-    object_name: str,
+    cube_pos: np.ndarray,
     box_center: tuple[float, float],
     inner_half: float,
     box_top: float,
     table_height: float,
-) -> torch.Tensor:
+) -> np.ndarray:
     """Boolean per environment: the cube rests inside the box.
 
     The cube's centre must be within the box's inner footprint and below the
-    rim's top edge. ``box_center`` is in the env frame's xy plane. Used as the
-    success termination and as the success reward.
+    rim's top edge.
     """
-    obj: Entity = env.scene[object_name]
-    rel = obj.data.root_link_pos_w - env.scene.env_origins
-    inside_xy = (torch.abs(rel[:, 0] - box_center[0]) < inner_half) & (
-        torch.abs(rel[:, 1] - box_center[1]) < inner_half
+    inside_xy = (np.abs(cube_pos[:, 0] - box_center[0]) < inner_half) & (
+        np.abs(cube_pos[:, 1] - box_center[1]) < inner_half
     )
-    below_rim = rel[:, 2] < (table_height + box_top)
-    return inside_xy & below_rim
+    return inside_xy & (cube_pos[:, 2] < table_height + box_top)
 
 
-def success_reward(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    box_center: tuple[float, float],
-    inner_half: float,
-    box_top: float,
-    table_height: float,
-) -> torch.Tensor:
-    """1.0 on the step the cube first counts as inside the box."""
-    return in_box(
-        env, object_name, box_center, inner_half, box_top, table_height
-    ).float()
-
-
-def cube_height_above_table(
-    env: ManagerBasedRlEnv, object_name: str, table_height: float
-) -> torch.Tensor:
-    """Metric: cube height above the table surface, in metres."""
-    obj: Entity = env.scene[object_name]
-    return obj.data.root_link_pos_w[:, 2] - table_height
+def success_reward(inside: np.ndarray) -> np.ndarray:
+    """1.0 while the cube counts as inside the box."""
+    return inside.astype(np.float64)
 
 
 ##
@@ -160,11 +98,53 @@ def cube_height_above_table(
 
 
 def cube_dropped(
-    env: ManagerBasedRlEnv,
-    object_name: str,
-    table_height: float,
-    floor_height: float,
-) -> torch.Tensor:
+    cube_pos: np.ndarray, table_height: float, floor_height: float
+) -> np.ndarray:
     """True when the cube has left the table and is falling to the floor."""
-    obj: Entity = env.scene[object_name]
-    return obj.data.root_link_pos_w[:, 2] < (table_height + floor_height)
+    return cube_pos[:, 2] < table_height + floor_height
+
+
+def illegal_contact(force: np.ndarray, threshold: float) -> np.ndarray:
+    """True when the gripper presses on the workspace harder than ``threshold``.
+
+    ``force`` is ``(n, nsensors, 3)``; the strongest contact wins.
+    """
+    magnitude = np.linalg.norm(force, axis=-1).max(axis=-1)
+    return magnitude > threshold
+
+
+def nan_detected(qpos: np.ndarray) -> np.ndarray:
+    """True when a simulation has gone non-finite."""
+    return ~np.isfinite(qpos).all(axis=-1)
+
+
+##
+# Penalties. All of these return <= 0.
+##
+
+
+def action_rate_cost(action: np.ndarray, previous_action: np.ndarray) -> np.ndarray:
+    """Squared change of the action between two policy steps."""
+    return -np.sum(np.square(action - previous_action), axis=-1)
+
+
+def joint_pos_limit_cost(
+    qpos: np.ndarray,
+    addresses: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    margin: float = 0.0,
+) -> np.ndarray:
+    """How far the joints are past their range, summed over joints."""
+    position = qpos[:, addresses]
+    below = np.maximum(lower - margin - position, 0.0)
+    above = np.maximum(position - upper + margin, 0.0)
+    return -np.sum(below + above, axis=-1)
+
+
+def joint_velocity_hinge_cost(
+    qvel: np.ndarray, addresses: np.ndarray, max_vel: float
+) -> np.ndarray:
+    """How far the joints exceed ``max_vel``, summed over joints."""
+    excess = np.maximum(np.abs(qvel[:, addresses]) - max_vel, 0.0)
+    return -np.sum(excess, axis=-1)

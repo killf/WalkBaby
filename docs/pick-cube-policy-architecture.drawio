@@ -1,0 +1,156 @@
+<mxfile host="app.diagrams.net" agent="MCode" type="device">
+  <diagram id="page-policy" name="策略网络结构">
+    <mxGraphModel dx="1400" dy="850" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="850" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="p1_title" value="WalkBaby-PickCube-ArmOnly 策略网络 · SpatialSoftmaxCNN（actor / critic，仓库自实现）" style="text;html=1;align=left;verticalAlign=middle;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1320" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_in_actor" value="actor 观测 (B, 18)&lt;br&gt;joint_pos_rel 6 · joint_vel 6 · last_action 6" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_in_camera" value="camera 观测 (B, 128, 96, 3) uint8&lt;br&gt;wrist_rgb（仅腕部相机，3:4）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="250" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_in_critic" value="critic 观测 (B, 21)&lt;br&gt;18 维 + cube_pos 3（特权，仅 critic）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="600" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_norm_actor" value="ObservationNormalizer&lt;br&gt;(x − mean) · rsqrt(var + 1e-8)，clip ±10" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="380" y="110" width="260" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_norm_critic" value="ObservationNormalizer&lt;br&gt;(x − mean) · rsqrt(var + 1e-8)，clip ±10" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="380" y="600" width="260" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_cnn" value="CNN 编码器 ×2（actor / critic 各一份，不共享）" style="swimlane;startSize=24;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="380" y="230" width="300" height="315" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_conv1" value="permute + /255 → AvgPool2d 2× → (B, 3, 64, 48)&lt;br&gt;Conv2d 3→16 · k5 · s2 · pad2 + ELU → (B, 16, 32, 24)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p1_cnn">
+          <mxGeometry x="20" y="55" width="260" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_conv2" value="Conv2d 16→32 · k3 · s2 · pad1 + ELU&lt;br&gt;(B, 32, 16, 12)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p1_cnn">
+          <mxGeometry x="20" y="145" width="260" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_ssm" value="SpatialSoftmax（T = 1.0，网格 16×12）&lt;br&gt;(B, 64) 每通道期望 (x, y) ∈ [−1, 1]" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p1_cnn">
+          <mxGeometry x="20" y="235" width="260" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_cat_actor" value="concat → (B, 82)&lt;br&gt;18 维 1D + 64 维关键点" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="760" y="180" width="260" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_cat_critic" value="concat → (B, 85)&lt;br&gt;21 维 1D + 64 维关键点" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="760" y="600" width="260" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_mlp_actor" value="MLP 82 → 256 → 256 → 128 → 6&lt;br&gt;ELU，末层线性" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="180" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_head_actor" value="torch.distributions.Normal&lt;br&gt;μ ∈ R⁶，状态无关可学习 σ（init 1.0）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="300" width="280" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_action" value="动作 a ~ N(μ, σ)  (B, 6)&lt;br&gt;target = HOME + 0.5 · a" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="430" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_mlp_critic" value="MLP 85 → 256 → 256 → 128 → 1&lt;br&gt;ELU，末层线性" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="600" width="280" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_value" value="V(s)  (B, 1)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="720" width="280" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_note" value="归一化器只作用在 1D 观测上；图像进 CNN 前已 permute + /255 落到 [0, 1]。导出 ONNX：输入 state (batch, 18) + image (batch, 128, 96, 3)，输出 action (batch, 6)，归一化器与 /255 都烘焙在图内。" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="720" width="1000" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_in_actor" target="p1_norm_actor" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_in_camera" target="p1_conv1" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_conv1" target="p1_conv2" parent="p1_cnn">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_conv2" target="p1_ssm" parent="p1_cnn">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_norm_actor" target="p1_cat_actor" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e6" value="actor 的 64 维" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=11;" edge="1" source="p1_ssm" target="p1_cat_actor" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_cat_actor" target="p1_mlp_actor" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e8" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_mlp_actor" target="p1_head_actor" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e9" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_head_actor" target="p1_action" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e10" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_in_critic" target="p1_norm_critic" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e11" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_norm_critic" target="p1_cat_critic" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e12" value="critic 的 64 维" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=11;" edge="1" source="p1_ssm" target="p1_cat_critic" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e13" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_cat_critic" target="p1_mlp_critic" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p1_e14" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="p1_mlp_critic" target="p1_value" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-compare" name="MLPModel vs SpatialSoftmaxCNNModel">
+    <mxGraphModel dx="1400" dy="750" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="750" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="p2_title" value="MLPModel vs SpatialSoftmaxCNNModel（迁移前的 rsl-rl 5.4.2 / mjlab 1.6.1，仅作编码器选型依据）" style="text;html=1;align=left;verticalAlign=middle;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1320" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_lane_mlp" value="MLPModel（microduck_rl）" style="swimlane;horizontal=0;startSize=150;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="80" width="640" height="460" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_m1" value="输入：只有 1D 观测组 (B, C)&lt;br&gt;出现 4 维张量直接 raise ValueError" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="p2_lane_mlp">
+          <mxGeometry x="170" y="30" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_m2" value="处理：concat → EmpiricalNormalization → MLP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="p2_lane_mlp">
+          <mxGeometry x="170" y="115" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_m3" value="输出：动作分布 / V(s)&lt;br&gt;与 PPO 的 Distribution 接口一致" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="p2_lane_mlp">
+          <mxGeometry x="170" y="200" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_m4" value="ONNX：单输入 obs → 输出 actions" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="p2_lane_mlp">
+          <mxGeometry x="170" y="285" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_m5" value="microduck_rl：61 维 → (512, 256, 128) → 14 维动作" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" vertex="1" parent="p2_lane_mlp">
+          <mxGeometry x="170" y="370" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_lane_cnn" value="SpatialSoftmaxCNNModel（WalkBaby）" style="swimlane;horizontal=0;startSize=150;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="720" y="80" width="640" height="460" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_c1" value="输入：1D 组 (B, C) + 2D 组 (B, C, H, W)&lt;br&gt;一个 2D 组都没有会 raise，提示改用 MLP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p2_lane_cnn">
+          <mxGeometry x="170" y="30" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_c2" value="处理：1D → 归一化；每个 2D 组 → CNN + SpatialSoftmax&lt;br&gt;拼接后进同一个 MLP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p2_lane_cnn">
+          <mxGeometry x="170" y="115" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_c3" value="池化：soft-argmax，每通道输出 2 个期望坐标&lt;br&gt;不是 flatten，也不是全局 max / avg 池化" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p2_lane_cnn">
+          <mxGeometry x="170" y="200" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_c4" value="ONNX：输入 obs + 每个 2D 组名 → 输出 actions" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p2_lane_cnn">
+          <mxGeometry x="170" y="285" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_c5" value="WalkBaby 现行实现：18 维 + (128, 96, 3) → AvgPool 2× → (256, 256, 128) → 6 维动作" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;" vertex="1" parent="p2_lane_cnn">
+          <mxGeometry x="170" y="370" width="450" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p2_common" value="共同点：都继承同一个 MLP 头和 Distribution 接口（sample / log_prob / entropy），归一化都只作用在 1D 观测上。差别只有两点：能不能吃图像；特征图怎么压成向量。迁移后这些模块由本仓库自带实现（ObservationNormalizer / SpatialSoftmaxCNN / 自写 PPO），结构保持一致。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="40" y="570" width="1320" height="80" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

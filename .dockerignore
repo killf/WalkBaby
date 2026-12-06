@@ -13,7 +13,6 @@ __pycache__
 logs
 output
 runs
-wandb
 *.onnx
 
 # Docs and editor state

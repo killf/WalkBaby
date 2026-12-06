@@ -1,27 +1,26 @@
 # syntax=docker/dockerfile:1.7
 #
-# WalkBaby training image: mjlab (MuJoCo Warp) + PPO on a single NVIDIA GPU.
+# WalkBaby training image: MuJoCo + PyTorch PPO on a single NVIDIA GPU.
 #
 # Build (from the repo root):
 #   docker build -t walkbaby:latest .
 #
 # Run training on the host (single A10 or any CUDA GPU):
 #   docker run --rm --gpus '"device=0"' \
-#     -e WANDB_API_KEY -e WANDB_ENTITY -e WANDB_PROJECT \
-#     -v "$PWD/logs:/app/logs" -v "$PWD/output:/app/output" \
+#     -v "$PWD/logs:/app/logs" \
 #     walkbaby:latest train WalkBaby-PickCube-ArmOnly \
-#       --env.scene.num-envs 4096 --agent.max_iterations 20000
+#       --num-envs 1024 --max-iterations 3000
 #
 # Host requirements:
 #   - NVIDIA driver >= 525 (CUDA 12.x); 570+ recommended.
 #   - nvidia-container-toolkit so `--gpus all` can see the card.
-#   - The CUDA runtime ships in the pip wheels (torch cu128, warp cu12), not in
-#     the base image; the host driver provides the kernel side.
+#   - The CUDA runtime ships in the pip wheels (torch cu128), not in the base
+#     image; the host driver provides the kernel side.
 
 FROM nvidia/cuda:12.9.1-base-ubuntu24.04 AS base
 
 LABEL org.opencontainers.image.title="walkbaby" \
-      org.opencontainers.image.description="RL training environments for LeKiwi / SO-ARM on mjlab" \
+      org.opencontainers.image.description="RL training environments for LeKiwi / SO-ARM on MuJoCo and PyTorch" \
       org.opencontainers.image.source="https://github.com/killf/WalkBaby"
 
 # MUJOCO_GL/MUJOCO_EGL_DEVICE_ID: offscreen rendering on the NVIDIA GPU, never a
@@ -49,11 +48,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 #   - libegl1/libgl1: EGL + OpenGL for MuJoCo offscreen render.
 #   - libglib2.0-0t64: GLib, needed by the GL/EGL stack on Ubuntu 24.04.
 #   - libosmesa6: software-GL fallback (MUJOCO_GL=osmesa) when EGL is absent.
-#   - git/curl: wandb git metadata and health checks.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        git \
         libegl1 \
         libgl1 \
         libglib2.0-0t64 \
@@ -77,13 +74,13 @@ RUN userdel --remove ubuntu \
 # the source so code changes do not re-download the CUDA wheels.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-install-project --no-dev
+    uv sync --frozen --no-install-project --no-dev --extra cuda
 
 # Application layer.
 COPY src/ ./src/
 COPY README.md LICENSE ./
 RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev --extra cuda
 
 USER walkbaby
 ENV HOME=/home/walkbaby

@@ -1,11 +1,12 @@
 # AGENTS.md
 
 RL training environments for WalkBaby — the LeKiwi mobile manipulator and its
-SO-101 follower arm — built on [mjlab](https://github.com/mujocolab/mjlab)
-(MuJoCo Warp) with PPO (rsl_rl). Policies are trained here at 30 Hz, exported to
-ONNX, and deployed through LeRobot's `so101_follower` / `lekiwi` drivers.
-Sim2real transfer is the whole point: every convention below exists because
-breaking it produces a policy that works in the viewer and fails on hardware.
+SO-101 follower arm — on plain [MuJoCo](https://mujoco.org) and PyTorch. Physics
+is `mujoco.batch` (MuJoCo's own thread pool), PPO is implemented here, and the
+policies are trained at 30 Hz, exported to ONNX and deployed through LeRobot's
+`so101_follower` / `lekiwi` drivers. Sim2real transfer is the whole point: every
+convention below exists because breaking it produces a policy that works in the
+viewer and fails on hardware.
 
 The first task is `WalkBaby-PickCube-ArmOnly`: pick a 30 mm target cube off the
 table and drop it into the box beside it, among green, blue and yellow
@@ -15,45 +16,58 @@ cannot solve it — the camera is load-bearing, not decoration.
 ## Commands
 
 ```bash
-uv run list-envs                                                      # live task registry
-uv run scripts/check_model.py                                         # model facts: limits, masses, fingertip clearance
-uv run --with pytest pytest tests/                                    # CPU cfg invariants, no GPU needed
-uv run train <TASK_ID> --env.scene.num-envs 64 --agent.max_iterations 5   # SMOKE TEST — always run first
-uv run train <TASK_ID> --env.scene.num-envs 4096                      # full training, needs an NVIDIA GPU
-uv run play <TASK_ID> --wandb-run-path <entity/project/run_id>
-uv run train <TASK_ID> --agent.load-checkpoint model_XXXX.pt --agent.resume True
-uv run scripts/submit_cluster.py --dry-run                         # kubectl client-side check, no cluster contact
-uv run scripts/submit_cluster.py                                 # submit the training Job
+uv sync --extra cuda        # NVIDIA build (cluster)
+uv sync --extra rocm        # AMD ROCm build: GPU runs the policy, physics stays on the CPU
+uv sync --extra rocm --extra export    # adds onnx, needed only to export a policy
+uv run --extra rocm list-envs
+uv run --extra rocm --with pytest pytest tests/          # CPU invariants, no GPU needed
+uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 64 --max-iterations 5 --num-steps-per-env 8   # SMOKE TEST — always run first
+uv run --extra rocm train WalkBaby-PickCube-ArmOnly --num-envs 256
+uv run --extra rocm play WalkBaby-PickCube-ArmOnly --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt
+uv run --extra rocm train WalkBaby-PickCube-ArmOnly --checkpoint model_XXXX.pt --resume
 ```
 
-A 5-iteration smoke test at 64 envs catches ~95 % of config errors for cents.
-Never launch a long run without one.
+A 5-iteration smoke test at 64 envs catches ~95 % of config errors in under a
+minute. Never launch a long run without one.
+
+The accelerator is an extra because torch is published per hardware stack and
+the two stacks cannot be installed side by side. `uv.lock` carries both
+variants at once. `uv run` re-syncs the environment, so it must repeat the
+extra — without it the accelerator build is removed and a CPU-only torch is
+installed instead.
+
+`MUJOCO_GL` selects the GL backend for rendering: `glfw` on Windows (the only
+one the wheels ship there), `egl` or `osmesa` on Linux.
 
 ## Repo map
 
-- `src/walkbaby/tasks/mdp.py` — ALL custom MDP functions (observations,
-  rewards, terminations). Add new functions here, grouped by role.
-- `src/walkbaby/tasks/pick_cube_env_cfg.py` — the task cfg module: tuned
-  constants at the top, then observation / action / event / reward / termination
-  terms, the factory `make_pick_cube_env_cfg(play)` and the PPO runner cfg.
-- `src/walkbaby/tasks/__init__.py` — task registration.
-- `src/walkbaby/robot/so101_constants.py` — arm `EntityCfg`, HOME pose, actuator
-  cfg, joint / geom / site name patterns.
+- `src/walkbaby/sim/scene.py` — assembles the scene with `MjSpec`, sets every
+  solver option explicitly and sorts the geoms into render buckets.
+- `src/walkbaby/sim/batch.py` — `SimBatch`, a thin wrapper over `mujoco.batch`
+  that resolves every element by name.
+- `src/walkbaby/sim/render.py` — tiled wrist-camera rendering with per-environment
+  bucket culling.
+- `src/walkbaby/tasks/mdp.py` — ALL custom MDP functions (observations, rewards,
+  terminations), plain NumPy so they can be tested without a simulation.
+- `src/walkbaby/tasks/pick_cube.py` — the task: tuned constants at the top, then
+  `PickCubeEnv` with its reset / step / observation / reward / termination code.
+- `src/walkbaby/tasks/__init__.py` — task registry.
+- `src/walkbaby/rl/` — `normalizer.py` (running statistics), `vision.py`
+  (spatial-softmax CNN), `policy.py` (actor and critic), `ppo.py` (rollout buffer
+  and update), `runner.py` (training loop, CSV log, checkpoints), `export.py`
+  (ONNX).
+- `src/walkbaby/cli/` — `train`, `play`, `list-envs`.
+- `src/walkbaby/robot/so101_constants.py` — arm names, HOME pose, joint / geom /
+  site patterns.
 - `src/walkbaby/robot/workspace.py` + `workspace.xml` — table, box, scene
   cameras and the four cubes.
 - `src/walkbaby/robot/so101/` — MuJoCo Menagerie `robotstudio_so101`, vendored
   unchanged with its LICENSE.
-- `scripts/check_model.py` — prints and checks the model facts the task design
-  depends on.
-- `scripts/submit_cluster.py` — `kubectl apply -f k8s.yaml`. `k8s.example.yaml` is
-  the committed manifest; cluster-specific values — namespace, image, log PVC,
-  scheduling — are edited in `k8s.yaml`, which git does not track.
-  `WALKBABY_K8S_CFG` names the cluster kubeconfig.
-- `tests/` — cfg-invariant and model-invariant tests (CPU, no GPU needed).
+- `tests/` — model-invariant and task-invariant tests (CPU, no GPU needed).
 
-Dependencies point one way: `tasks` → `robot/*_constants` → `mjlab`. Nothing in
-`src/walkbaby/` imports LeRobot; the ONNX file plus the observation/action
-contract are the only interface to the deployment side.
+Dependencies point one way: `tasks` → `sim` → `robot/*_constants` → `mujoco`.
+Nothing in `src/walkbaby/` imports LeRobot; the ONNX file plus the
+observation/action contract are the only interface to the deployment side.
 
 ## Invariants — do not break these
 
@@ -67,32 +81,33 @@ contract are the only interface to the deployment side.
   33.3 Hz. LeRobot's environments declare `fps: 30` and the real driver's loop
   ceiling is 30 Hz, so training and deployment share one rate with no
   resampling. Changing it means retraining.
+- **`MjSpec.attach` resolves option conflicts in favour of the parent.** Every
+  solver option the task depends on is set explicitly in `scene.build_spec`;
+  leaving one out silently falls back to MuJoCo's default. `tests/` locks them.
 - **Obs normalization is ON** → the normalizer must be baked into the exported
   ONNX. In-sim play hides the bug (it applies the normalizer anyway), so never
   hand-convert a checkpoint.
 - **Policies are UNFILTERED** (no action low-pass in training). Don't add EMA
   filtering without a matched runtime flag and a transfer test.
-- **Domain randomization must not accumulate across resets.** mjlab's `dr.*`
-  ops with `operation="abs"` are non-accumulating by construction; a custom DR
-  function must restore-then-apply.
-- **The actor never sees the cube pose.** Only the critic gets `cube_pos`. If
-  the actor gets it, the policy stops looking at the image and the colour
-  disambiguation that makes the task real is silently lost.
-- **Fixed-base entities need a reset event.** `reset_root_state_uniform` with
-  empty ranges is the only thing that places the robot, the workspace and their
-  cameras per environment; without it every environment stacks at the origin.
+- **Domain randomization must not accumulate across resets.** Friction is
+  written through `SimBatch.expand`, which applies an absolute value before
+  every call, so it cannot drift; a custom DR function must restore-then-apply.
+- **The actor never sees the cube pose.** Only the critic gets it. If the actor
+  gets it, the policy stops looking at the image and the colour disambiguation
+  that makes the task real is silently lost. `tests/` asserts this.
+- **A reset writes state and calls `forward(ids)`.** `Batch.reset()` discards
+  whatever was written before it, so it is not part of the reset path.
 
-## Penalty sign convention (bit four envs)
+## Penalty sign convention
 
-mjlab 1.6.1's stock cost functions return **≥ 0**, including
-`manipulation_mdp.joint_velocity_hinge_penalty`, whose docstring wrongly claims
-"Returns a negative penalty". They therefore take a **NEGATIVE** weight. A
-penalty written in this repository whose name ends in `_penalty` returns ≤ 0
-and takes a **POSITIVE** weight. A negative weight on a self-negating penalty
-double-negates into a reward for the violation and the policy will farm it.
+Every cost function in `mdp.py` returns **≤ 0** and takes a **POSITIVE** weight;
+every reward returns **≥ 0** and also takes a positive weight. There is no
+second convention to remember, and a sign error cannot double-negate into a
+reward for the violation.
 
-**The infallible check: on every run, every `Episode_Reward/<penalty>` in wandb
-must be ≤ 0.**
+**The infallible check: on every run, every `reward/<penalty>` column in
+`logs/<experiment>/progress.csv` must be ≤ 0.** The weights live in
+`REWARD_WEIGHTS`; `tests/` asserts they are all positive.
 
 ## Reward design — rules that were each learned the hard way
 
@@ -106,24 +121,28 @@ must be ≤ 0.**
 - **Gates must measure the thing, not a proxy.** `lift` and `place` are gated on
   jaw–cube contact so that pushing the cube along the table pays nothing.
 - **Regularizers come in two kinds.** Motion-blockers penalize what the motion
-  physically requires — keep them low. Smoothness (`action_rate_l2`) damps
-  jitter without blocking slow big motions — safe to weight, but introduce it
-  AFTER skill discovery (curriculum from ~0).
+  physically requires — keep them low. Smoothness (`action_rate`) damps jitter
+  without blocking slow big motions — safe to weight, but introduce it AFTER
+  skill discovery (curriculum from ~0). `JOINT_VEL_CURRICULUM` does this.
 - **Compare reward mass, not weights, when copying regularizers between envs.**
   PPO sees relative advantage.
 - **Tracking Gaussian std:** ≈ the error you still care about, not the max error.
 
 ## Training ops & reading a run
 
-- Logs in `logs/<experiment_name>/`; resume with
-  `--agent.load-checkpoint model_XXXX.pt --agent.resume True`.
-- Watch per-iteration: mean reward rising AND episode length behaving as the task
-  demands; every penalty term ≤ 0; the MAIN task terms actually growing (total
-  reward can rise purely on regularizers while the cube never moves).
-  `Episode_Reward/<term>` logs the WEIGHTED value.
+- Logs in `logs/walkbaby_pick_cube/progress.csv`; checkpoints next to it;
+  resume with `--checkpoint model_XXXX.pt --resume`.
+- Watch per-iteration: `mean_reward` rising AND `mean_episode_length` behaving as
+  the task demands; every `reward/<penalty>` ≤ 0; the MAIN task terms actually
+  growing (total reward can rise purely on regularizers while the cube never
+  moves). `reward/<term>` logs the WEIGHTED value.
+- `terminated/<cause>` says why episodes ended. An untrained policy ends most of
+  its episodes on `ee_workspace_collision` within a few steps, which makes
+  `mean_episode_length` look alarmingly short; that is the arm being thrown at
+  the table, not a bug.
 - **Measure before theorizing.** When a run "fails", evaluate the actual
   checkpoint headlessly before changing rewards. Sim metrics can pass while the
-  video fails the human eye — watch the video.
+  frames fail the human eye — `play` writes them as PNGs, look at them.
 - Report what rollouts actually show, not "it works".
 
 ## Sim2real footguns
@@ -131,16 +150,20 @@ must be ≤ 0.**
 - **Verify grasp geometry in sim before training.** The jaw body sits ≈ 6.6 mm
   below the pinch point, and the STS3215 needs ≈ 1.5 s of simulated time to
   close through 110°. Cubes under 20 mm get squeezed out; 30 mm is inside the
-  working range. `scripts/check_model.py` locks the clearance.
+  working range. `tests/test_so101_model.py` locks the clearance.
 - **The arm model's own mass is the reference.** Menagerie says 0.485 kg for the
   arm links; the LeKiwi URDF claims 5.2 kg and is not used.
-- **Actuators are the model's own STS3215 servos** (`XmlActuatorCfg` wrapping the
-  XML actuators), not a DC-motor model. The BAM-identified parameters are
-  recorded in `docs/task-design/pick-cube.md` §2.4 for a later fidelity
-  upgrade, which needs the real kit's supply voltage and measured command delay.
-- **A fresh `uv sync --frozen` is the ground truth** (the cluster runs one):
-  anything that only works via manually-installed local packages will die
-  remotely. Keep `pyproject.toml` honest.
-- **Wheels are per-architecture and per-index.** `torch` and `warp-lang` must
-  stay DIRECT dependencies with `[tool.uv.sources]` index bindings, because uv
-  applies sources to direct dependencies only.
+- **Actuators are the model's own STS3215 servos** (the XML actuators, driven
+  directly), not a DC-motor model. The BAM-identified parameters are recorded in
+  `docs/task-design/pick-cube.md` §2.4 for a later fidelity upgrade, which needs
+  the real kit's supply voltage and measured command delay.
+- **A fresh `uv sync --frozen --extra <cuda|rocm>` is the ground truth** (the
+  cluster runs one): anything that only works via manually-installed local
+  packages will die remotely. Keep `pyproject.toml` honest.
+- **Wheels are per-architecture and per-index.** `torch` must stay a DIRECT
+  dependency with `[tool.uv.sources]` index bindings, because uv applies sources
+  to direct dependencies only. The same rule applies to the ROCm runtime packages
+  (`rocm*`, `amd-torch-device-*`): the `rocm` extra lists them explicitly.
+- **The exported ONNX takes raw observations**: a state vector in the
+  environment's units and an image in `[0, 255]`. The `/255` scaling and the
+  normalizer are inside the graph; the deployment side must not apply either.

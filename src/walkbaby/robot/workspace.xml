@@ -1,10 +1,9 @@
 <!--
   WalkBaby workspace: the table, the box the cube has to be dropped into, and
-  the two scene cameras. Everything lives in one body so that mjlab's mocap
-  wrapper for fixed-base entities places the cameras per environment.
+  the two scene cameras. Everything lives in one body, which the scene attaches
+  at TABLE_HEIGHT above the floor.
 
-  The body origin is the arm's base point on the table surface; the entity's
-  init_state lifts the whole body to TABLE_HEIGHT above the floor.
+  The body origin is the arm's base point on the table surface.
 -->
 <mujoco model="walkbaby_workspace">
   <worldbody>
