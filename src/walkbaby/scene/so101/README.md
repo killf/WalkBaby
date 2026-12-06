@@ -3,10 +3,6 @@
 > [!IMPORTANT]
 > Requires MuJoCo 3.1.3 or later.
 
-## Changelog
-
-See [CHANGELOG.md](./CHANGELOG.md) for a full history of changes.
-
 ## Overview
 
 This package contains a robot description (MJCF) of the [The Robot Studio SO101 robot](https://github.com/TheRobotStudio/SO-ARM100/tree/main/Simulation/SO101) developed by [I2
