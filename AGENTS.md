@@ -64,9 +64,10 @@ one the wheels ship there), `egl` or `osmesa` on Linux.
 - `src/walkbaby/scene/ground/` — the ground the whole scene stands on: ten
   photographic styles in `textures.py`, the vendored CC0 photographs and their
   licence in `assets/`, the sizes and the material bindings in `__init__.py`.
-- `src/walkbaby/scene/trash/` — the trash can the cube goes into: the designs in
-  `designs.py`, the sizes and the plastic in `__init__.py`; a scene compiles the
-  one design its `TrashSpec` names.
+- `src/walkbaby/scene/trash/` — the trash can the cube goes into:
+  `open_box.xml`, the design the scene compiles, with the woven-basket
+  photograph and its licence in `assets/`. It is a free rigid body (see the
+  invariants).
 - `src/walkbaby/tasks/pick_cube.py` — the task: tuned constants at the top, then
   `PickCubeEnv`, which owns the model, the physics, the camera and the episode
   bookkeeping and holds its randomization, reset, step, observation, reward and
@@ -142,6 +143,16 @@ observation/action contract are the only interface to the deployment side.
   wall of the `low_front` design is on the side the robot comes from. Its
   rotation is written out when it is placed, so it can never end up tilted or
   upside down. `tests/` asserts it.
+- **The trash can is a free rigid body, not scenery.** It carries a
+  `<freejoint>` and its mass comes from the geoms' density (63 g), so the
+  gripper can shove it and the cube's impact moves it. Three consequences for
+  the task code: a reset restores the trash's pose **and** its velocity — a
+  `qpos` write alone leaves the basket drifting; the scene's randomization
+  writes `body_pos`, which for a body with a free joint is its reset pose
+  `qpos0`, not a live pose; and the success criterion reads the trash's live
+  pose (`data.xpos`), never the position the scene was drawn at, because the
+  basket moves. Its friction with the floor is `mu = 1`, so light contact
+  leaves it standing and a firm shove slides it.
 
 ## The scene is a parameter
 
