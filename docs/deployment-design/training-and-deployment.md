@@ -23,13 +23,14 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ## 2. Dependencies and versions
 
-**[confirmed]** The runtime dependencies are `mujoco`, `numpy` and `opencv-python-headless`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
+**[confirmed]** The runtime dependencies are `mujoco`, `numpy`, `opencv-python-headless` and `gymnasium`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
 
 | Package | Version | Note |
 | --- | --- | --- |
-| `mujoco` | ≥ 4.1.0 | One simulation per environment, stepped at 30 Hz |
-| `numpy` | ≥ 2.5.5 | The environment step and the observations are NumPy |
-| `opencv-python-headless` | ≥ 4.12.0 | Writes the replay frames; headless, the cluster has no GUI |
+| `mujoco` | ≥ 4.1 | One simulation per environment, stepped at 30 Hz |
+| `numpy` | ≥ 2.5 | The environment step and the observations are NumPy |
+| `opencv-python-headless` | ≥ 5.1 | Writes the replay frames; headless, the cluster has no GUI |
+| `gymnasium` | ≥ 1.4 | The environment API; the `mujoco` extra brings the physics |
 | `torch` | 2.14.0+rocm10.2.0 (`rocm`), cu128 build (`cuda`) | From the AMD ROCm index for gfx1151, resp. the PyTorch cu128 index |
 | `onnx` | ≥ 1.16.0 | Optional `export` extra, needed only to write a policy file |
 | Python | ≥ 3.12, < 3.13 | |

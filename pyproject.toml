@@ -14,11 +14,12 @@ dependencies = [
   # Physics (one MuJoCo simulation per environment) and arrays. The
   # training stack is PyTorch, which is an extra because its wheels are
   # published per hardware stack.
-  "mujoco>=4.1.0",
-  "numpy>=2.5.5",
+  "mujoco>=4.1",
+  "numpy>=2.5",
   # Writing the replay frames. Headless: only imwrite is needed, and the
   # cluster has no GUI.
-  "opencv-python-headless>=4.12.0",
+  "opencv-python-headless>=5.1",
+  "gymnasium[mujoco]>=1.4"
 ]
 
 [project.optional-dependencies]

@@ -49,7 +49,7 @@ One uv project: training only. The deployment side lives in LeRobot and consumes
 
 ```
 WalkBaby/
-├── pyproject.toml                    # deps (mujoco, numpy), cuda/rocm/export extras,
+├── pyproject.toml                    # deps (mujoco, numpy, gymnasium), cuda/rocm/export extras,
 │                                     # train / play / list-envs entry points
 ├── uv.lock
 ├── Dockerfile                        # CUDA + uv, used for cluster training
