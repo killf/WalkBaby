@@ -59,7 +59,7 @@ MOVING_TIP_GEOMS: tuple[str, ...] = (
 GRIPPER_BODY = "gripper"
 
 ##
-# Initial state. Arm folded above the table with the gripper half open, so a
+# Initial state. Arm folded above the floor with the gripper half open, so a
 # zero action holds a pose that can descend around the cube.
 ##
 

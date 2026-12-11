@@ -1,33 +1,44 @@
-"""Pick the target cube off the table and put it into the box beside it.
+"""Pick the cube off the floor and put it into the trash can beside it.
 
-The target is told apart from the three distractors by colour, so a state-only
-policy cannot solve the task: the wrist camera is load-bearing. The actor sees
-the image and the arm's own state; only the critic is told where the cube is.
+There is one cube and one trash can. The cube's colour and position are drawn
+with the scene, so a state-only policy cannot solve the task: the wrist camera is
+load-bearing. The actor sees the image and the arm's own state; only the critic
+is told where the cube is.
 
 Everything runs in NumPy on the CPU. The physics is one MuJoCo simulation and
 the network lives on the GPU, so the environment hands out NumPy arrays and the
 runner moves them.
 
-The scene is described by :class:`PickCubeConfig`: the table, the box, the
-floor, the four cubes and the arm's colour, plus the ranges the scene may drift
-over from one episode to the next. The randomization lives here, in the
-environment, and is written into the compiled model in place.
+The scene is described by :class:`PickCubeConfig`: the floor, the trash can, the
+cube and the arm's colour, plus the ranges the scene may drift over. The
+randomization lives here, in the environment, and is written into the compiled
+model in place.
+
+A scene is drawn once, when the environment is created, and :meth:`PickCubeEnv.randomize_scene`
+draws another one on demand. A reset never draws: it restores the initial state
+of the scene that is already in the model, so the same scene can be replayed
+episode after episode. A step never resets either: the caller decides when the
+episode ends and calls :meth:`PickCubeEnv.reset` itself.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 
 import mujoco
 import numpy as np
 
 from walkbaby.scene import assemble
-from walkbaby.scene import bin
 from walkbaby.scene import ground
+from walkbaby.scene import render as render_mod
 from walkbaby.scene import so101
-from walkbaby.scene.assemble import CubeSpec, RandomizationConfig, SceneConfig
-from walkbaby.tasks.base import TaskEnv
+from walkbaby.scene import trash
+from walkbaby.scene.assemble import CubeSpec
+from walkbaby.scene.assemble import RandomizationConfig
+from walkbaby.scene.assemble import SceneConfig
 
 ##
 # Tuned constants.
@@ -53,14 +64,32 @@ is about 5.1 rad/s; the template's 0.5 rad/s would tax the reaching motion this
 task needs."""
 
 CONTACT_FORCE_LIMIT = 10.0
-"""Newtons of gripper-on-table force that end an episode."""
+"""Newtons of gripper-on-floor force that end an episode."""
 
 FLOOR_HEIGHT = -0.05
-"""How far below the table surface the cube counts as dropped."""
+"""How far below the floor the cube counts as dropped."""
 
 JOINT_POS_NOISE = 0.01
 JOINT_VEL_NOISE = 1.5
 """Uniform observation noise on the actor's proprioception, in rad and rad/s."""
+
+CUBE_HUE_RANGE = (0.0, 360.0)
+"""The cube's hue is drawn from the whole circle whenever the scene is drawn,
+whatever the domain randomization says, so the policy cannot lean on one
+colour."""
+
+CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))
+"""The box the cube's centre is drawn from whenever the scene is drawn, in
+metres, as ``((x_min, x_max), (y_min, y_max))`` in the arm's frame. Every
+corner is reachable at pinch height without the arm touching the floor."""
+
+CUBE_YAW_RANGE = (-0.35, 0.35)
+"""The cube's heading, in radians, drawn whenever the scene is drawn."""
+
+TRASH_POSITION_RANGE = ((0.15, 0.23), (0.05, 0.15))
+"""The box the trash can's centre is drawn from whenever the scene is drawn, in
+metres. Its y range starts beyond the cube's, so the two can never spawn into
+each other."""
 
 REWARD_WEIGHTS: dict[str, float] = {
     "reach": 1.0,
@@ -91,6 +120,17 @@ FINGERTIP_FRICTION_RANGES = {
 }
 """Slide, spin and roll friction of the fingertip geoms."""
 
+DOMAIN_RANDOMIZATION = RandomizationConfig(
+    cube_size=(0.0299, 0.0301),
+    trash_size=(0.085, 0.095),
+    trash_hue=(-10.0, 10.0),
+    ground_style=ground.STYLES,
+    robot_hue=(-10.0, 10.0),
+)
+"""The domain randomization of docs/task-design/pick-cube.md section 9: the cube
+is 30 mm +-0.1 mm and the hues jitter by ten degrees. A run opts in with
+``train --dr``; without it every range stays ``None``."""
+
 
 @dataclass(frozen=True)
 class PickCubeConfig:
@@ -102,8 +142,28 @@ class PickCubeConfig:
     episode_length_s: float = EPISODE_LENGTH_S
 
 
-class PickCubeEnv(TaskEnv):
-    """One pick-cube environment: an arm, a table, four cubes and a box."""
+class PickCubeEnv:
+    """One pick-cube environment: an arm, one cube and a trash can.
+
+    It owns the compiled model, the physics, the wrist camera and the episode
+    bookkeeping, and it holds the task's own rewards, terminations and
+    randomization as methods.
+
+    The step protocol: ``reset()`` starts a fresh episode and returns its first
+    observation; ``step(action)`` advances one policy step and returns
+    ``(obs, rewards, terminated, truncated, causes)``. ``causes`` says which
+    condition ended the episode, if any.
+
+    A step never resets. When an episode ends the environment stays where it
+    ended, and the caller calls ``reset()`` to start the next one — that is the
+    only way the state is restored. ``reset()`` restores the initial state of
+    the scene that is already in the model; it never draws a new one.
+    ``randomize_scene()`` draws a new scene and writes it into the model, and it
+    is called once when the environment is created.
+
+    ``step(action)`` commands the arm; ``step_idle()`` advances the physics
+    without commanding anything, which is what a viewer steps through.
+    """
 
     def __init__(
         self,
@@ -114,14 +174,29 @@ class PickCubeEnv(TaskEnv):
         play: bool = False,
     ):
         self.config = config if config is not None else PickCubeConfig()
-        super().__init__(
-            self.config.scene,
-            decimation=self.config.decimation,
-            episode_length_s=self.config.episode_length_s,
-            seed=seed,
-            render=render,
-            play=play,
+        self.play = play
+        self.decimation = self.config.decimation
+        self.rng = np.random.default_rng(seed)
+
+        self.model = assemble.build_model(self.config.scene)
+        self.data = mujoco.MjData(self.model)
+        self.renderer = (
+            render_mod.CameraRenderer(
+                self.model, so101.name("wrist_cam"), *self.config.scene.image_size
+            )
+            if render
+            else None
         )
+        self.max_episode_steps = (
+            1 << 30
+            if play
+            else round(
+                self.config.episode_length_s / (self.decimation * assemble.PHYSICS_TIMESTEP)
+            )
+        )
+        self._action = np.zeros(self.action_dim)
+        self._previous_action = np.zeros(self.action_dim)
+        self._step_count = 0
 
         joints = tuple(so101.name(joint) for joint in so101.ALL_JOINTS)
         self._joint_qpos, self._joint_dof = self._joint_addresses(joints)
@@ -136,13 +211,9 @@ class PickCubeEnv(TaskEnv):
         )
         self._home = np.array([so101.HOME_JOINT_POS[joint] for joint in so101.ALL_JOINTS])
 
-        self._cube_qpos = {
-            cube.name: self._cube_address(cube.name) for cube in self.config.scene.cubes
-        }
+        self._cube_qpos = self._cube_address(self.config.scene.cube.name)
         self._target_body = mujoco.mj_name2id(
-            self.model,
-            mujoco.mjtObj.mjOBJ_BODY,
-            self.config.scene.cube_body(self.config.scene.target),
+            self.model, mujoco.mjtObj.mjOBJ_BODY, self.config.scene.cube_body()
         )
         self._grasp_site = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_SITE, so101.name(so101.GRASP_SITE)
@@ -152,11 +223,13 @@ class PickCubeEnv(TaskEnv):
         self._fingertips = self._fingertip_geoms()
 
         self.joint_vel_weight = REWARD_WEIGHTS["joint_vel_hinge"]
-        self._cubes: dict[str, CubeSpec] = {}
-        self._bin = self.config.scene.bin
+        self._cube: CubeSpec = self.config.scene.cube
+        self._trash = self.config.scene.trash
         self._ground_style = self.config.scene.ground_style
+        self._cube_yaw: float = 0.0
 
         self._randomize_fingertip_friction()
+        self.randomize_scene()
         self.reset()
 
     ##
@@ -223,40 +296,49 @@ class PickCubeEnv(TaskEnv):
                 )
             self.model.geom_friction[self._fingertips, axis] = values
 
-    def _randomize_scene(self) -> None:
-        """Draw the scene for a new episode and write it into the model.
+    def randomize_scene(self) -> None:
+        """Draw the scene and write it into the model.
 
-        Every write is absolute, so a reset can never accumulate on top of the
+        This is the only place the scene changes. It runs once when the
+        environment is created, and the training loop calls it again at an
+        episode boundary when it wants a new scene.
+
+        Every write is absolute, so a redraw can never accumulate on top of the
         previous one.
+
+        The state is left alone: the scene's geometry and colours are in the
+        model, the cube's pose is in the state, so ``reset()`` has to follow
+        this to put the cube where the new scene put it.
         """
         base = self.config.scene
         randomization = self.config.randomization
 
-        self._cubes = {}
-        for cube in base.cubes:
-            spec = replace(
-                cube,
-                size=self._uniform(randomization.cube_size, cube.size),
-                color=self._shift(cube.color, self._uniform(randomization.cube_hue, 0.0)),
-            )
-            self._cubes[cube.name] = spec
-            assemble.set_cube_size(self.model, spec)
-            assemble.set_cube_color(self.model, spec)
-
-        design = base.bin.design
-        if randomization.bin_design:
-            design = str(self.rng.choice(randomization.bin_design))
-        offset_x = self._offset(randomization.bin_position)
-        offset_y = self._offset(randomization.bin_position)
-        self._bin = replace(
-            base.bin,
-            design=design,
-            position=(base.bin.position[0] + offset_x, base.bin.position[1] + offset_y),
-            inner=self._uniform(randomization.bin_size, base.bin.inner),
-            color=self._shift(base.bin.color, self._uniform(randomization.bin_hue, 0.0)),
+        self._cube = replace(
+            base.cube,
+            position=(
+                float(self.rng.uniform(*CUBE_POSITION_RANGE[0])),
+                float(self.rng.uniform(*CUBE_POSITION_RANGE[1])),
+            ),
+            size=self._uniform(randomization.cube_size, base.cube.size),
+            color=assemble.shift_hue(base.cube.color, float(self.rng.uniform(*CUBE_HUE_RANGE))),
         )
-        bin.set_geometry(self.model, self._bin)
-        bin.set_active(self.model, self._bin, self._table_height)
+        self._cube_yaw = float(self.rng.uniform(*CUBE_YAW_RANGE))
+        assemble.set_cube_size(self.model, self._cube)
+        assemble.set_cube_color(self.model, self._cube)
+
+        self._trash = replace(
+            base.trash,
+            position=(
+                float(self.rng.uniform(*TRASH_POSITION_RANGE[0])),
+                float(self.rng.uniform(*TRASH_POSITION_RANGE[1])),
+            ),
+            inner=self._uniform(randomization.trash_size, base.trash.inner),
+            color=assemble.shift_hue(
+                base.trash.color, self._uniform(randomization.trash_hue, 0.0)
+            ),
+        )
+        trash.set_geometry(self.model, self._trash)
+        trash.set_position(self.model, self._trash)
 
         style = base.ground_style
         if randomization.ground_style:
@@ -267,7 +349,7 @@ class PickCubeEnv(TaskEnv):
         if base.robot_color is not None:
             assemble.set_robot_color(
                 self.model,
-                self._shift(base.robot_color, self._uniform(randomization.robot_hue, 0.0)),
+                assemble.shift_hue(base.robot_color, self._uniform(randomization.robot_hue, 0.0)),
             )
 
     def _uniform(self, span: tuple[float, float] | None, default: float) -> float:
@@ -276,23 +358,65 @@ class PickCubeEnv(TaskEnv):
             return default
         return float(self.rng.uniform(span[0], span[1]))
 
-    def _offset(self, radius: float | None) -> float:
-        """Draw an offset within a radius, or stay where the config says."""
-        if radius is None:
-            return 0.0
-        return float(self.rng.uniform(-radius, radius))
-
-    def _shift(
-        self, color: tuple[float, float, float, float], degrees: float
-    ) -> tuple[float, float, float, float]:
-        """Rotate a colour's hue, unless nothing is asked for."""
-        if degrees == 0.0:
-            return color
-        return assemble.shift_hue(color, degrees)
-
     ##
     # Episode control.
     ##
+
+    def reset(self) -> dict[str, np.ndarray]:
+        """Start a new episode and return its first observation.
+
+        The scene stays as it is: only the state of the arm and the cube is
+        restored, so every episode starts from the same picture. This is the
+        only way the state is restored — ``step()`` never resets.
+        """
+        self._reset_episode()
+        self._step_count = 0
+        return self._observe()
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[dict[str, np.ndarray], dict[str, float], bool, bool, dict[str, bool]]:
+        """Advance one policy step under the given action."""
+        self._previous_action[:] = self._action
+        self._action[:] = action
+        self._apply_action(action)
+        return self._finish_step()
+
+    def step_idle(
+        self,
+    ) -> tuple[dict[str, np.ndarray], dict[str, float], bool, bool, dict[str, bool]]:
+        """Advance one policy step without commanding the arm.
+
+        The actuators keep the control they were last given, so the arm holds
+        its pose. This is what a viewer needs: the physics has to move on, but
+        there is no policy to draw an action from.
+
+        The episode bookkeeping is the same as ``step()``: the rewards, the
+        terminations and the step count all advance, and nothing is reset.
+        """
+        return self._finish_step()
+
+    def _finish_step(
+        self,
+    ) -> tuple[dict[str, np.ndarray], dict[str, float], bool, bool, dict[str, bool]]:
+        """Move the physics on and report what the step did."""
+        self._advance()
+        self._step_count += 1
+
+        rewards = self._reward_terms()
+        causes = self._termination_causes()
+        terminated = any(causes.values())
+        truncated = self._step_count >= self.max_episode_steps
+        return self._observe(), rewards, terminated, truncated, causes
+
+    def _advance(self) -> None:
+        """Advance the physics by one policy step.
+
+        ``mj_forward`` runs after the last substep so the contact sensors read
+        the state the arm is actually in.
+        """
+        mujoco.mj_step(self.model, self.data, nstep=self.decimation)
+        mujoco.mj_forward(self.model, self.data)
 
     def set_iteration(self, iteration: int) -> None:
         """Advance the reward curriculum to a training iteration."""
@@ -305,31 +429,22 @@ class PickCubeEnv(TaskEnv):
         self.joint_vel_weight = weight
 
     def _reset_episode(self) -> None:
-        """Draw a new scene and put the arm back at the HOME pose."""
-        self._randomize_scene()
-
+        """Put the arm back at the HOME pose and the cube back where it started."""
         qpos = self.data.qpos
         qpos[self._joint_qpos] = self._home
-        for name, address in self._cube_qpos.items():
-            spec = self._cubes[name]
-            spawn = np.array([
-                spec.position[0],
-                spec.position[1],
-                self.config.scene.table_height + spec.size / 2.0,
-            ])
-            offset = np.array([
-                self.rng.uniform(-spec.position_range[0], spec.position_range[0]),
-                self.rng.uniform(-spec.position_range[1], spec.position_range[1]),
-                0.0,
-            ])
-            yaw = self.rng.uniform(*spec.yaw_range)
-            qpos[address : address + 3] = spawn + offset
-            qpos[address + 3 : address + 7] = [
-                np.cos(yaw / 2.0),
-                0.0,
-                0.0,
-                np.sin(yaw / 2.0),
-            ]
+        spec = self._cube
+        yaw = self._cube_yaw
+        qpos[self._cube_qpos : self._cube_qpos + 3] = (
+            spec.position[0],
+            spec.position[1],
+            spec.size / 2.0,
+        )
+        qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [
+            np.cos(yaw / 2.0),
+            0.0,
+            0.0,
+            np.sin(yaw / 2.0),
+        ]
         self.data.qvel[:] = 0.0
         self.data.ctrl[self._actuators] = self._home
         self.data.time = 0.0
@@ -354,20 +469,16 @@ class PickCubeEnv(TaskEnv):
         return np.stack([self._sensor_data(name) for name in self._collision_sensors])
 
     @property
-    def _table_height(self) -> float:
-        return self.config.scene.table_height
-
-    @property
     def _target_size(self) -> float:
-        return self._cubes[self.config.scene.target].size
+        return self._cube.size
 
     @property
     def _goal(self) -> np.ndarray:
-        """Where the cube rests once it is inside the bin."""
+        """Where the cube rests once it is inside the trash can."""
         return np.array([
-            self._bin.position[0],
-            self._bin.position[1],
-            self._table_height + self._bin.floor_thickness + self._target_size / 2.0,
+            self._trash.position[0],
+            self._trash.position[1],
+            self._trash.floor_thickness + self._target_size / 2.0,
         ])
 
     ##
@@ -386,12 +497,12 @@ class PickCubeEnv(TaskEnv):
         return float(np.any(self._grasp_found()))
 
     def _lift_reward(self, grasp: float) -> float:
-        """Gaussian on the cube's height above the table, gated on the grasp.
+        """Gaussian on the cube's height above the floor, gated on the grasp.
 
         Without the gate the policy is paid for pushing the cube along the
-        table, which is not a lift.
+        floor, which is not a lift.
         """
-        height = float(self.data.xpos[self._target_body][2] - self._table_height)
+        height = float(self.data.xpos[self._target_body][2])
         return float(np.exp(-np.square(height) / LIFT_STD**2) * grasp)
 
     def _place_reward(self, grasp: float) -> float:
@@ -401,8 +512,8 @@ class PickCubeEnv(TaskEnv):
         return float(np.exp(-error / PLACE_STD**2) * grasp)
 
     def _success_reward(self) -> float:
-        """1.0 while the cube counts as inside the bin."""
-        return 1.0 if self._inside_bin() else 0.0
+        """1.0 while the cube counts as inside the trash can."""
+        return 1.0 if self._inside_trash() else 0.0
 
     def _action_rate_cost(self) -> float:
         """Squared change of the action between two policy steps."""
@@ -434,35 +545,37 @@ class PickCubeEnv(TaskEnv):
             "joint_pos_limits": self._joint_pos_limit_cost(),
             "joint_vel_hinge": self._joint_velocity_hinge_cost(),
         }
-        weights = dict(REWARD_WEIGHTS)
-        weights["joint_vel_hinge"] = self.joint_vel_weight
-        return {name: weights[name] * value for name, value in terms.items()}
+        return {
+            name: value
+            * (self.joint_vel_weight if name == "joint_vel_hinge" else REWARD_WEIGHTS[name])
+            for name, value in terms.items()
+        }
 
     ##
     # Terminations.
     ##
 
-    def _inside_bin(self) -> bool:
-        """True when the cube rests inside the bin.
+    def _inside_trash(self) -> bool:
+        """True when the cube rests inside the trash can.
 
-        The cube's centre must be within the bin's clear width at its height
+        The cube's centre must be within the trash can's clear width at its height
         and below the rim's top edge.
         """
         cube = self.data.xpos[self._target_body]
-        height = cube[2] - (self._table_height + self._bin.floor_thickness)
-        half = bin.half_width_at(self._bin, height)
-        offset_x = cube[0] - self._bin.position[0]
-        offset_y = cube[1] - self._bin.position[1]
-        if self._bin.design == "round_bin":
+        height = cube[2] - self._trash.floor_thickness
+        half = trash.half_width_at(self._trash, height)
+        offset_x = cube[0] - self._trash.position[0]
+        offset_y = cube[1] - self._trash.position[1]
+        if self._trash.design == "round_trash":
             inside_xy = bool(np.hypot(offset_x, offset_y) < half)
         else:
             inside_xy = (abs(offset_x) < half) and (abs(offset_y) < half)
-        return bool(inside_xy and cube[2] < self._table_height + self._bin.top)
+        return bool(inside_xy and cube[2] < self._trash.top)
 
     def _cube_dropped(self) -> bool:
-        """True when the cube has left the table and is falling to the floor."""
+        """True when the cube has fallen through the floor surface."""
         cube = self.data.xpos[self._target_body]
-        return bool(cube[2] < self._table_height + FLOOR_HEIGHT)
+        return bool(cube[2] < FLOOR_HEIGHT)
 
     def _ee_workspace_collision(self) -> bool:
         """True when the gripper presses on the workspace too hard."""
@@ -476,7 +589,7 @@ class PickCubeEnv(TaskEnv):
     def _termination_causes(self) -> dict[str, bool]:
         """Which end conditions hold right now."""
         return {
-            "success": self._inside_bin(),
+            "success": self._inside_trash(),
             "cube_dropped": self._cube_dropped(),
             "ee_workspace_collision": self._ee_workspace_collision(),
             "nan": self._nan(),
@@ -515,7 +628,7 @@ class PickCubeEnv(TaskEnv):
                 self._joint_positions(),
                 self._joint_velocities(),
                 self._action,
-                cube - np.array(self.config.scene.arm_base),
+                cube,
             ]
         )
 
@@ -531,3 +644,22 @@ class PickCubeEnv(TaskEnv):
             "actor": 3 * joints,
             "critic": 3 * joints + 3,
         }
+
+    def _observe(self) -> dict[str, np.ndarray]:
+        observation = {
+            "actor": self._actor_state().astype(np.float32),
+            "critic": self._critic_state().astype(np.float32),
+        }
+        if self.renderer is not None:
+            observation["camera"] = self.renderer.render(self.data.qpos)
+        return observation
+
+    @property
+    def image_shape(self) -> tuple[int, int, int]:
+        """``(height, width, channels)`` of the camera observation."""
+        height, width = self.config.scene.image_size
+        return height, width, 3
+
+    def close(self) -> None:
+        if self.renderer is not None:
+            self.renderer.close()

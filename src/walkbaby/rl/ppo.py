@@ -14,7 +14,8 @@ from dataclasses import dataclass
 
 import torch
 
-from walkbaby.rl.policy import Actor, Critic
+from walkbaby.rl.policy import Actor
+from walkbaby.rl.policy import Critic
 
 
 @dataclass

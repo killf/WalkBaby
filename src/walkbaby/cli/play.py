@@ -14,7 +14,8 @@ import cv2
 import torch
 
 from walkbaby.rl.policy import Actor
-from walkbaby.tasks import make_env, task_ids
+from walkbaby.tasks import make_env
+from walkbaby.tasks import task_ids
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -52,6 +53,11 @@ def main(argv: list[str] | None = None) -> int:
             frame.parent.mkdir(parents=True, exist_ok=True)
             # MuJoCo renders RGB, OpenCV writes BGR.
             cv2.imwrite(str(frame), cv2.cvtColor(obs["camera"], cv2.COLOR_RGB2BGR))
+            if terminated or truncated:
+                # A step never resets, so the next episode gets a newly drawn
+                # scene and an explicit reset.
+                env.randomize_scene()
+                obs = env.reset()
             print(
                 f"step {step:4d} | reward {sum(rewards.values()):+8.3f} | "
                 f"return {returns:+9.3f} | done {int(terminated or truncated)}",

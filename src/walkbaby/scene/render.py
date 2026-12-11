@@ -4,8 +4,8 @@ Two things make the picture cheap enough to take on every policy step:
 
 * **Bucket culling.** MuJoCo draws every mesh in the scene whether or not it
   reaches the picture. The arm's 400k triangles are the whole cost, and the
-  wrist camera sees the gripper and the table, so the links behind the camera
-  are hidden per frame through ``geomgroup`` (see ``scene.py``).
+  wrist camera sees the gripper and the floor, so the links behind the camera
+  are hidden per frame through ``geomgroup`` (see ``assemble.py``).
 * **One readback.** Reading pixels back is nearly free (0.4 ms for a 768x1024
   framebuffer), so the frame is drawn once and read in a single call.
 
@@ -76,12 +76,8 @@ class CameraRenderer:
         camera: str,
         height: int,
         width: int,
-        shadows: bool = False,
     ):
         self.model = model
-        self.height = height
-        self.width = width
-        self.shadows = shadows
         self.camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera)
         assert self.camera_id >= 0, f"no camera named {camera!r} in the scene"
 
@@ -93,7 +89,6 @@ class CameraRenderer:
         self.camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
         self.camera.fixedcamid = self.camera_id
         self.scene = mujoco.MjvScene(model, maxgeom=1000)
-        self.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = int(shadows)
         self.context = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_150)
         # The textures live on the GPU only once they are uploaded, and the
         # upload happens per context.

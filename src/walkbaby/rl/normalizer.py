@@ -15,17 +15,16 @@ from torch import nn
 class ObservationNormalizer(nn.Module):
     """Per-dimension running mean and variance, applied inside the model."""
 
-    def __init__(self, dim: int, eps: float = 1e-8, clip: float = 10.0):
+    def __init__(self, dim: int):
         super().__init__()
         self.register_buffer("mean", torch.zeros(dim))
         self.register_buffer("var", torch.ones(dim))
         self.register_buffer("count", torch.tensor(1e-4))
-        self.eps = eps
-        self.clip = clip
 
     def forward(self, observation: torch.Tensor) -> torch.Tensor:
-        normalized = (observation - self.mean) * torch.rsqrt(self.var + self.eps)
-        return torch.clamp(normalized, -self.clip, self.clip)
+        """``(x - mean) * rsqrt(var + 1e-8)``, clamped to +-10."""
+        normalized = (observation - self.mean) * torch.rsqrt(self.var + 1e-8)
+        return torch.clamp(normalized, -10.0, 10.0)
 
     @torch.no_grad()
     def update(self, observation: torch.Tensor) -> None:

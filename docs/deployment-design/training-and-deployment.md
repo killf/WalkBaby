@@ -23,12 +23,13 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ## 2. Dependencies and versions
 
-**[confirmed]** The runtime dependencies are `mujoco` and `numpy`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
+**[confirmed]** The runtime dependencies are `mujoco`, `numpy` and `opencv-python-headless`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
 
 | Package | Version | Note |
 | --- | --- | --- |
-| `mujoco` | ≥ 4.0.1 (4.1.0 installed) | One simulation per environment, stepped at 30 Hz |
-| `numpy` | ≥ 2.0.0 | The environment step, the observations and the scene textures are NumPy |
+| `mujoco` | ≥ 4.1.0 | One simulation per environment, stepped at 30 Hz |
+| `numpy` | ≥ 2.5.5 | The environment step and the observations are NumPy |
+| `opencv-python-headless` | ≥ 4.12.0 | Writes the replay frames; headless, the cluster has no GUI |
 | `torch` | 2.14.0+rocm10.2.0 (`rocm`), cu128 build (`cuda`) | From the AMD ROCm index for gfx1151, resp. the PyTorch cu128 index |
 | `onnx` | ≥ 1.16.0 | Optional `export` extra, needed only to write a policy file |
 | Python | ≥ 3.12, < 3.13 | |
@@ -41,7 +42,7 @@ The accelerator is an **extra**, because torch is published per hardware stack a
 
 ### 2.1 Why the versions are pinned this way
 
-- The LeRobot EnvHub environment pins `mujoco==4.0.1`; WalkBaby requires `>=4.0.1` and borrows that environment's **XML and assets only**, never its `env.py`.
+- The LeRobot EnvHub environment pins `mujoco==4.0.1`; WalkBaby requires `>=4.1.0` and borrows that environment's **XML and assets only**, never its `env.py`.
 - The `export` extra is separate so that a training image does not carry the exporter, and a deployment image does not need PyTorch.
 
 ## 3. Container image
@@ -96,6 +97,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 | `uv run --extra rocm --with pytest pytest tests/` | CPU invariants: task, model, scene assembly |
 | `uv run --extra rocm train <TASK> --max-iterations 5 --num-steps 8` | Smoke test: shapes, NaN, reward terms computable |
 | `uv run --extra rocm train <TASK>` | Full training |
+| `uv run --extra rocm train <TASK> --dr` | Same, with the domain randomization of [Task Design §9](../task-design/pick-cube.md) switched on |
 | `uv run --extra rocm train <TASK> --checkpoint model_XXXX.pt --resume` | Resume from a checkpoint |
 | `uv run --extra rocm play <TASK> --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` | Replay a trained policy and write the wrist frames as PNGs |
 | `uv run --extra rocm --extra export train <TASK> --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` | Export the actor of a checkpoint to ONNX, normalizer baked in |

@@ -1,12 +1,12 @@
 # Task Design — Pick the Cube and Place It in the Box
 
-This document defines the first target: train the SO-101 arm to pick the target cube off the table and put it into the box beside it. Embodiment and directory conventions: [Project Structure](../project-structure.md). Runtime and commands: [Training and Deployment](../deployment-design/training-and-deployment.md).
+This document defines the first target: train the SO-101 arm to pick the target cube off the floor and put it into the box beside it. Embodiment and directory conventions: [Project Structure](../project-structure.md). Runtime and commands: [Training and Deployment](../deployment-design/training-and-deployment.md).
 
 Annotation convention: **[confirmed]** backed by code, a file or a measurement; **[proposed]** this round's recommendation; **[open]** blocks implementation.
 
 ## 1. Goal and success definition
 
-**[confirmed]** The policy starts from a home pose, finds the target cube among coloured distractors on the table, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
+**[confirmed]** The policy starts from a home pose, finds the target cube among coloured distractors on the floor, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
 
 **Success criterion**: the cube's centre lies inside the box's inner footprint and below the rim top. Meeting the criterion terminates the episode and pays the `success` bonus on that step. The 0.5 s hold is not implemented in the first version.
 
@@ -77,11 +77,11 @@ The check that settles it at run time: on every run, every `reward/<penalty>` co
 
 ### 3.1 The target, the distractors and the box
 
-**[confirmed]** The target is a **30 mm cube**, on the table, 10 g — the mass LeRobot gives its 30 mm wooden cube. The real one must be measured.
+**[confirmed]** The target is a **30 mm cube**, on the floor, 10 g — the mass LeRobot gives its 30 mm wooden cube. The real one must be measured.
 
-- Distractors: green, blue and yellow cubes of the same size, elsewhere on the table.
+- Distractors: green, blue and yellow cubes of the same size, elsewhere on the floor.
 - Box: inner 90 mm, rim 35 mm above a 4 mm floor, 4 mm walls — LeRobot's proportions. It sits beside the target, and the release happens above the rim, so the jaws never enter the box.
-- Table: flat surface at 0.75 m above the floor plane; the cube's initial pose is randomised within a fixed range.
+- Floor: there is no table. The arm stands on the ground and the cubes and the bin stand beside it, so the floor is the workspace surface; the cube's initial pose is randomised within a fixed range.
 
 ### 3.2 Measured grasp geometry
 
@@ -95,7 +95,7 @@ Measured directly on the Menagerie model with MuJoCo, arm at LeRobot's reference
 | +10° | 29.7 mm | 4.62 mm | 3.3 mm |
 | −10° | 4.4 mm | 4.62 mm | 7.5 mm |
 
-**[confirmed]** The jaw body reaches **≈ 6.6 mm below the pinch point** (the midpoint of the two fingertip clusters) at the pinch angles that matter. A cube resting on the table can therefore be pinched only if the pinch point is at least 6.6 mm above the table and still below the cube's top — for a 30 mm cube that is a comfortable window, for a 16 mm cube a narrow one.
+**[confirmed]** The jaw body reaches **≈ 6.6 mm below the pinch point** (the midpoint of the two fingertip clusters) at the pinch angles that matter. A cube resting on the floor can therefore be pinched only if the pinch point is at least 6.6 mm above the floor and still below the cube's top — for a 30 mm cube that is a comfortable window, for a 16 mm cube a narrow one.
 
 **[confirmed]** The gripper needs about **1.5 s of simulated time** to close through 110°: the STS3215's velocity ceiling is ≈ 5.1 rad/s, so a closing phase shorter than that leaves the jaws part-way and the measurement is meaningless.
 
@@ -120,7 +120,7 @@ Full cycle in simulation: solve a grasp pose with the pinch point on the cube �
 
 ### 3.4 Cameras
 
-**[confirmed]** The arm model carries `wrist_cam`, and the workspace adds a `front` and a `top` camera. The policy renders **only the wrist camera**, at 128×96 — the 3:4 aspect of the real wrist camera (480×640) — because the gripper and the table in front of it are what the policy needs to see, and every extra camera multiplies the render cost of every environment.
+**[confirmed]** The arm model carries `wrist_cam`, and it is the scene's only camera. The policy renders **only the wrist camera**, at 128×96 — the 3:4 aspect of the real wrist camera (480×640) — because the gripper and the floor in front of it are what the policy needs to see, and every extra camera multiplies the render cost of every environment.
 
 ## 4. Observation
 
@@ -163,7 +163,7 @@ The skeleton follows the staged reach → grasp → lift → place structure, wi
 | --- | --- | --- | --- |
 | `reach` | +1.0 | `exp(−d²/σ²)` on the grasp-site-to-cube distance, `σ=0.10` | Staged approach |
 | `grasp` | +0.5 | 1.0 while any gripper-subtree body touches the target cube | Makes "push the cube along" worthless |
-| `lift` | +1.0 | `exp(−h²/σ²)` on the cube's height above the table, `σ=0.05`, gated on `grasp` | Lift, not slide |
+| `lift` | +1.0 | `exp(−h²/σ²)` on the cube's height above the floor, `σ=0.05`, gated on `grasp` | Lift, not slide |
 | `place` | +1.0 | `exp(−d²/σ²)` on the cube's distance to the goal point in the box, `σ=0.08`, gated on `grasp` | The second half of the task |
 | `success` | +10.0 | 1.0 on the step the §1 criterion is met | The episode ends on that step |
 | `action_rate` | +0.01 | −‖a − a_prev‖² | Smoothness; a cost, so the weighted value is ≤ 0 |
@@ -183,11 +183,11 @@ The `microduck_rl` reward rules apply:
 | --- | --- |
 | `time_out` | Episode length limit, 10 s at 30 Hz (300 steps) |
 | `success` | §1 criterion met |
-| `cube_dropped` | The cube falls below the table surface |
-| `ee_workspace_collision` | Contact force between the gripper subtree and the workspace (table and box) exceeds 10 N |
+| `cube_dropped` | The cube falls below the floor surface |
+| `ee_workspace_collision` | Contact force between the gripper subtree and the floor exceeds 10 N |
 | `nan` | Non-finite physics state |
 
-`step()` returns the per-condition booleans as its fifth value, and the runner writes their counts to `terminated/<cause>` in `progress.csv`. An untrained policy ends most of its episodes on `ee_workspace_collision` within a few steps, which makes the mean episode length look alarmingly short; that is the arm being thrown at the table, not a bug.
+`step()` returns the per-condition booleans as its fifth value, and the runner writes their counts to `terminated/<cause>` in `progress.csv`. An untrained policy ends most of its episodes on `ee_workspace_collision` within a few steps, which makes the mean episode length look alarmingly short; that is the arm being thrown at the floor, not a bug.
 
 ## 8. Curriculum
 
@@ -207,29 +207,64 @@ The first version implements only the `joint_vel_hinge` weight schedule (0.01 �
 
 | Object | Parameter | Range | Notes |
 | --- | --- | --- | --- |
-| Cube | Position, orientation | ±30 mm, ±0.35 rad yaw | Implemented, every reset |
-| Distractors | Position, orientation | ±40 mm, full yaw | Implemented, every reset |
+| Cube | Position, orientation | ±30 mm, ±0.35 rad yaw | Implemented, every scene drawn |
+| Distractors | Position, orientation | ±40 mm, full yaw | Implemented, every scene drawn |
 | Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size` |
 | Cube | Colour | Hue jitter | Implemented, `RandomizationConfig.cube_hue` |
 | Bin | Position, size, colour, design | Configurable | Implemented, `RandomizationConfig.bin_*` |
 | Ground | Style | One of ten | Implemented, `RandomizationConfig.ground_style` |
-| Robot | Colour | Hue jitter | Implemented, `RandomizationConfig.robot_hue` |
+| Robot | Colour | Hue jitter | Implemented, `RandomizationConfig.robot_hue`; only fires when `SceneConfig.robot_color` is set |
 | Cube | Mass | ±20% | Designed, not implemented |
 | Distractors | Colour | Fixed per cube | The target's colour must never coincide with a distractor's |
 | Fingertip | Sliding friction | 0.3 – 1.5 | Implemented |
 | Fingertip | Torsional friction | 1e-4 – 2e-2 | Implemented, log-uniform |
 | Fingertip | Rolling friction | 1e-5 – 5e-3 | Implemented, log-uniform |
 | Observations | Joint position / velocity noise | ±0.01 rad, ±1.5 rad/s | Implemented, actor only |
-| Table | Sliding friction | **[open]** | |
+| Floor | Sliding friction | **[open]** | |
 | Actuator | Supply voltage | Real battery range | Needs the motor model of §2.4 |
 | Actuator | Command delay | Measured on the real kit | | 
 | Observations | Camera noise, lighting, image jitter | | Must not hide the target's colour |
 
-The randomization lives in the environment (`PickCubeEnv._randomize_scene`) and is
+The randomization lives in the environment (`PickCubeEnv.randomize_scene`) and is
 written into the compiled model as absolute values, so no randomization may
-accumulate across resets: the fingertip friction is written as an absolute value,
+accumulate across draws: the fingertip friction is written as an absolute value,
 and the sizes, colours and positions are written whole. `tests/test_pick_cube.py`
 resets twice and asserts that the friction is unchanged.
+
+A reset does not randomize. It restores the initial state of the scene that is
+already in the model, so the same picture comes back episode after episode. The
+scene is drawn when the environment is created, and a training run draws another
+one at each episode boundary.
+
+A step never resets either. When an episode ends the environment stays where it
+ended, and the caller — the runner, `play`, the viewer — calls `reset()` to
+start the next one.
+
+`step(action)` commands the arm. `step_idle()` advances the physics without
+commanding anything, so the arm holds its pose: that is what the viewer steps
+through, since it has no policy to draw an action from.
+
+A run opts in with `train --dr`, which applies `DOMAIN_RANDOMIZATION`. Without it
+every `RandomizationConfig` range stays `None`, so only the cube poses and the
+fingertip friction change from one scene to the next; the curriculum of §8
+widens the randomization at S5.
+
+### 9.1 The surfaces are photographs
+
+The ground and the bin carry vendored CC0 photographs of real materials (Poly
+Haven and ambientCG; the licences sit next to the files). A procedurally
+generated surface renders as flat colour, and the policy learns from exactly
+what the wrist camera sees, so the scene has to look like the room it is meant
+to imitate. Every style is compiled into the model, so the environment can
+switch between them in place.
+
+The bin's photograph is a grey detail map, so the bin's colour stays a scene
+parameter and its hue can still be randomized. The bin is a woven basket: the
+weave is what makes it read as a basket rather than a painted box, and its
+colour stays muted so it cannot be mistaken for the green distractor cube. The bin stands upright and its
+front — the low wall of the `low_front` design — faces the arm, so it is never
+tilted, turned around or dropped on its side.
+
 
 ## 10. Acceptance
 

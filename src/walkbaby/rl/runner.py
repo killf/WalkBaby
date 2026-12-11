@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import csv
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from walkbaby.rl import ppo
-from walkbaby.rl.policy import Actor, Critic
-from walkbaby.tasks.base import TaskEnv
+from walkbaby.rl.policy import Actor
+from walkbaby.rl.policy import Critic
+from walkbaby.tasks.pick_cube import PickCubeEnv
 
 EXPERIMENT_NAME = "walkbaby_pick_cube"
 
@@ -34,7 +36,7 @@ class TrainCfg:
 class Runner:
     """Owns the environment, the networks and the optimizer."""
 
-    def __init__(self, env: TaskEnv, cfg: TrainCfg):
+    def __init__(self, env: PickCubeEnv, cfg: TrainCfg):
         self.env = env
         self.cfg = cfg
         self.device = torch.device(cfg.device)
@@ -126,6 +128,10 @@ class Runner:
                 finished_lengths.append(episode_length)
                 episode_reward = 0.0
                 episode_length = 0
+                # The next episode runs on a newly drawn scene. The draw and
+                # the reset are both explicit: a step never resets.
+                self.env.randomize_scene()
+                obs = self.env.reset()
 
         self._obs = obs
         # The normalizers are part of the policy, so they learn from the same

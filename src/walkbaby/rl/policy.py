@@ -14,16 +14,13 @@ from walkbaby.rl.normalizer import ObservationNormalizer
 from walkbaby.rl.vision import SpatialSoftmaxCNN
 
 HIDDEN_DIMS: tuple[int, ...] = (256, 256, 128)
-CNN_CHANNELS: tuple[int, ...] = (16, 32)
-CNN_KERNELS: tuple[int, ...] = (5, 3)
-CNN_STRIDES: tuple[int, ...] = (2, 2)
 INIT_STD = 1.0
 
 
-def _mlp(in_dim: int, hidden_dims: tuple[int, ...], out_dim: int) -> nn.Sequential:
+def _mlp(in_dim: int, out_dim: int) -> nn.Sequential:
     layers: list[nn.Module] = []
     dim = in_dim
-    for hidden in hidden_dims:
+    for hidden in HIDDEN_DIMS:
         layers += [nn.Linear(dim, hidden), nn.ELU()]
         dim = hidden
     layers.append(nn.Linear(dim, out_dim))
@@ -36,7 +33,7 @@ class _Trunk(nn.Module):
     def __init__(self, state_dim: int, image_shape: tuple[int, int, int]):
         super().__init__()
         self.normalizer = ObservationNormalizer(state_dim)
-        self.cnn = SpatialSoftmaxCNN(image_shape, CNN_CHANNELS, CNN_KERNELS, CNN_STRIDES)
+        self.cnn = SpatialSoftmaxCNN(image_shape)
         self.out_dim = state_dim + self.cnn.out_dim
 
     def forward(self, state: torch.Tensor, image: torch.Tensor) -> torch.Tensor:
@@ -46,16 +43,10 @@ class _Trunk(nn.Module):
 class Actor(nn.Module):
     """Deterministic mean action plus a learned scalar standard deviation."""
 
-    def __init__(
-        self,
-        state_dim: int,
-        image_shape: tuple[int, int, int],
-        action_dim: int,
-        hidden_dims: tuple[int, ...] = HIDDEN_DIMS,
-    ):
+    def __init__(self, state_dim: int, image_shape: tuple[int, int, int], action_dim: int):
         super().__init__()
         self.trunk = _Trunk(state_dim, image_shape)
-        self.mlp = _mlp(self.trunk.out_dim, hidden_dims, action_dim)
+        self.mlp = _mlp(self.trunk.out_dim, action_dim)
         self.log_std = nn.Parameter(torch.log(torch.tensor(INIT_STD)))
 
     def forward(self, state: torch.Tensor, image: torch.Tensor) -> torch.Tensor:
@@ -70,15 +61,10 @@ class Actor(nn.Module):
 class Critic(nn.Module):
     """State value of a (state, image) pair."""
 
-    def __init__(
-        self,
-        state_dim: int,
-        image_shape: tuple[int, int, int],
-        hidden_dims: tuple[int, ...] = HIDDEN_DIMS,
-    ):
+    def __init__(self, state_dim: int, image_shape: tuple[int, int, int]):
         super().__init__()
         self.trunk = _Trunk(state_dim, image_shape)
-        self.mlp = _mlp(self.trunk.out_dim, hidden_dims, 1)
+        self.mlp = _mlp(self.trunk.out_dim, 1)
 
     def forward(self, state: torch.Tensor, image: torch.Tensor) -> torch.Tensor:
         return self.mlp(self.trunk(state, image)).squeeze(-1)

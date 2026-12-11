@@ -8,10 +8,10 @@ through LeRobot's `so101_follower` / `lekiwi` drivers. Sim2real transfer is the
 whole point: every convention below exists because breaking it produces a
 policy that works in the viewer and fails on hardware.
 
-The first task is `WalkBaby-PickCube-ArmOnly`: pick a 30 mm target cube off the
-table and drop it into the bin beside it, among green, blue and yellow
-distractors. The target is identified by **colour**, so a state-only policy
-cannot solve it — the camera is load-bearing, not decoration.
+The first task is `WalkBaby-PickCube-ArmOnly`: pick a 30 mm cube off the floor
+and drop it into the trash can beside it. There is one cube and one trash can;
+the cube's colour and position are redrawn whenever a scene is drawn, so a
+state-only policy cannot solve it — the camera is load-bearing, not decoration.
 
 ## Commands
 
@@ -46,18 +46,20 @@ one the wheels ship there), `egl` or `osmesa` on Linux.
   solver option explicitly, sorts the geoms into render buckets and owns the
   scene's configuration (`SceneConfig`, `RandomizationConfig`).
 - `src/walkbaby/scene/render.py` — wrist-camera rendering with bucket culling.
+- `src/walkbaby/scene/material.py` — binding a material's texture to the RGB role,
+  which every textured surface in the scene needs.
 - `src/walkbaby/scene/so101/` — MuJoCo Menagerie `robotstudio_so101`, vendored
   unchanged with its LICENSE; `__init__.py` holds the arm's names, HOME pose and
   joint / geom / site patterns.
 - `src/walkbaby/scene/ground/` — the ground the whole scene stands on: ten
-  procedural styles in `textures.py`, the sizes and the material bindings in
-  `__init__.py`.
-- `src/walkbaby/scene/bin/` — the bin the cube goes into: four designs in
-  `designs.py`, the sizes and the switching in `__init__.py`.
-- `src/walkbaby/tasks/base.py` — `TaskEnv`, the base class every task derives
-  from: the model, the physics, the camera and the episode bookkeeping.
+  photographic styles in `textures.py`, the vendored CC0 photographs and their
+  licence in `assets/`, the sizes and the material bindings in `__init__.py`.
+- `src/walkbaby/scene/trash/` — the trash can the cube goes into: the designs in
+  `designs.py`, the sizes and the plastic in `__init__.py`; a scene compiles the
+  one design its `TrashSpec` names.
 - `src/walkbaby/tasks/pick_cube.py` — the task: tuned constants at the top, then
-  `PickCubeEnv` with its randomization, reset, step, observation, reward and
+  `PickCubeEnv`, which owns the model, the physics, the camera and the episode
+  bookkeeping and holds its randomization, reset, step, observation, reward and
   termination code. **The rewards live here**, next to the thing they reward.
 - `src/walkbaby/tasks/__init__.py` — task registry.
 - `src/walkbaby/rl/` — `normalizer.py` (running statistics), `vision.py`
@@ -91,16 +93,35 @@ observation/action contract are the only interface to the deployment side.
   hand-convert a checkpoint.
 - **Policies are UNFILTERED** (no action low-pass in training). Don't add EMA
   filtering without a matched runtime flag and a transfer test.
-- **Domain randomization must not accumulate across resets.** The environment
-  writes absolute values into the compiled model (friction, sizes, colours,
-  positions), so a second reset cannot drift; a new DR function must
+- **Domain randomization must not accumulate.** The environment writes
+  absolute values into the compiled model (friction, sizes, colours,
+  positions), so a second draw cannot drift; a new DR function must
   restore-then-apply as well.
+- **A reset never randomizes the scene.** `reset()` restores the initial state
+  of the scene that is already in the model. `randomize_scene()` draws a new
+  one and is called when the environment is created and at a training run's
+  episode boundaries.
+- **A step never resets.** When an episode ends the environment stays where it
+  ended; the caller calls `reset()` to start the next one. Every caller —
+  the runner, `play`, the viewer — resets explicitly.
+- **`step(action)` commands the arm; `step_idle()` does not.** The viewer has
+  no policy to draw an action from, so it steps through the physics without
+  one and the arm holds its pose.
 - **The actor never sees the cube pose.** Only the critic gets it. If the actor
-  gets it, the policy stops looking at the image and the colour disambiguation
-  that makes the task real is silently lost. `tests/` asserts this.
+  gets it, the policy stops looking at the image and the camera stops being
+  load-bearing. `tests/` asserts this.
 - **A reset writes the state and calls `mj_forward`.** The environment owns the
-  reset path: the scene's randomization is written into the model first, then
-  the state, then the forward pass.
+  reset path: the state is written first, then the forward pass. The scene's
+  randomization is written into the model by `randomize_scene()`, not by the
+  reset, and the step never resets.
+- **The surfaces are photographs.** The ground and the trash can carry vendored
+  CC0 photographs. A style without a texture renders as a flat colour, and the
+  policy learns from exactly what the camera sees. `tests/` asserts that
+  every ground style and the trash can carry a texture.
+- **The trash can stands upright and faces the arm.** It has a front: the low
+  wall of the `low_front` design is on the side the robot comes from. Its
+  rotation is written out when it is placed, so it can never end up tilted or
+  upside down. `tests/` asserts it.
 
 ## The scene is a parameter
 
@@ -110,15 +131,22 @@ parameters that exist:
 
 | What | Where | How it is randomized |
 | --- | --- | --- |
-| Cube position, yaw | `CubeSpec.position`, `position_range`, `yaw_range` | every episode |
-| Cube size, colour | `CubeSpec.size`, `color` | size and hue per episode |
-| Bin position, size, colour, design | `BinSpec` | per episode; the design is switched by moving the unused designs out of the scene |
-| Ground style | `SceneConfig.ground_style` | one of the ten styles per episode |
-| Robot colour | `SceneConfig.robot_color` | hue per episode |
+| Cube position, yaw | `CUBE_POSITION_RANGE`, `CUBE_YAW_RANGE` in the task | every scene drawn |
+| Cube size | `CubeSpec.size` | every scene drawn, under `--dr` |
+| Cube colour | `CubeSpec.color` | a random hue over the whole circle, every scene drawn |
+| Trash can position | `TRASH_POSITION_RANGE` in the task | every scene drawn |
+| Trash can size, colour | `TrashSpec` | every scene drawn, under `--dr` |
+| Trash can design | `TrashSpec.design` | fixed: a scene compiles the one design it names |
+| Ground style | `SceneConfig.ground_style` | one of the ten styles, every scene drawn |
+| Robot colour | `SceneConfig.robot_color` | hue, every scene drawn |
 
-Every design and every style is compiled into the model, so switching between
-them is a write, not a rebuild. A structural change that cannot be written
-that way (a new geom) means a new model, so keep the set of designs fixed.
+A scene is drawn when the environment is created and again at each episode
+boundary of a training run. A reset replays the scene that is already in the
+model, so the same picture comes back episode after episode.
+
+Every ground style is compiled into the model, so switching between them is a
+write, not a rebuild. The trash can's design is not: it is fixed when the scene
+is built, so changing it means a new model.
 
 ## Penalty sign convention
 
@@ -141,7 +169,7 @@ the violation.
 - **No jackpots:** any "reach X" reward must be rate-limited or staged. An
   arrival state that then pays per step buys arbitrary violence.
 - **Gates must measure the thing, not a proxy.** `lift` and `place` are gated on
-  jaw–cube contact so that pushing the cube along the table pays nothing.
+  jaw–cube contact so that pushing the cube along the floor pays nothing.
 - **Regularizers come in two kinds.** Motion-blockers penalize what the motion
   physically requires — keep them low. Smoothness (`action_rate`) damps jitter
   without blocking slow big motions — safe to weight, but introduce it AFTER
@@ -161,7 +189,7 @@ the violation.
 - `terminated/<cause>` says why episodes ended. An untrained policy ends most of
   its episodes on `ee_workspace_collision` within a few steps, which makes
   `mean_episode_length` look alarmingly short; that is the arm being thrown at
-  the table, not a bug.
+  the floor, not a bug.
 - **Measure before theorizing.** When a run "fails", evaluate the actual
   checkpoint headlessly before changing rewards. Sim metrics can pass while the
   frames fail the human eye — `play` writes them as PNGs, look at them.

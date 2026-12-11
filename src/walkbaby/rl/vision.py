@@ -18,16 +18,22 @@ MIOpen's dense-convolution backward pass is pathologically slow on gfx1151 (a
 forward pass takes 1.18 ms, forward plus backward 37.29 ms), and the cost scales
 with the pixel count. Halving the input resolution cuts the encoder's
 forward+backward time by about 2.5x while a 30 mm cube still spans ~9 px, which
-is plenty for telling the target's colour apart from the distractors'.
+is plenty for telling a 30 mm cube apart from the floor around it.
 """
+
+
+CNN_CHANNELS: tuple[int, ...] = (16, 32)
+CNN_KERNELS: tuple[int, ...] = (5, 3)
+CNN_STRIDES: tuple[int, ...] = (2, 2)
+"""The conv stack: 3 -> 16 (k5, s2) -> 32 (k3, s2), ELU in between."""
 
 
 class SpatialSoftmax(nn.Module):
     """Expected ``(x, y)`` of each channel's activation, in ``[-1, 1]``."""
 
-    def __init__(self, channels: int, height: int, width: int, temperature: float = 1.0):
+    def __init__(self, channels: int, height: int, width: int):
         super().__init__()
-        self.temperature = nn.Parameter(torch.full((1, channels, 1, 1), temperature))
+        self.temperature = nn.Parameter(torch.ones(1, channels, 1, 1))
         ys = torch.linspace(-1.0, 1.0, height).view(1, 1, height, 1)
         xs = torch.linspace(-1.0, 1.0, width).view(1, 1, 1, width)
         self.register_buffer("grid_x", xs.expand(1, 1, height, width).clone())
@@ -48,23 +54,15 @@ class SpatialSoftmax(nn.Module):
 class SpatialSoftmaxCNN(nn.Module):
     """Conv stack over a ``(3, height, width)`` image in ``[0, 255]``."""
 
-    def __init__(
-        self,
-        image_shape: tuple[int, int, int],
-        output_channels: tuple[int, ...] = (16, 32),
-        kernel_size: tuple[int, ...] = (5, 3),
-        stride: tuple[int, ...] = (2, 2),
-        temperature: float = 1.0,
-        pool: int = INPUT_POOL,
-    ):
+    def __init__(self, image_shape: tuple[int, int, int]):
         super().__init__()
         height, width, channels = image_shape
-        assert height % pool == 0 and width % pool == 0, (
-            f"a {height}x{width} image is not divisible by the pool factor {pool}"
+        assert height % INPUT_POOL == 0 and width % INPUT_POOL == 0, (
+            f"a {height}x{width} image is not divisible by the pool factor {INPUT_POOL}"
         )
-        layers: list[nn.Module] = [nn.AvgPool2d(pool)] if pool > 1 else []
+        layers: list[nn.Module] = [nn.AvgPool2d(INPUT_POOL)]
         in_channels = channels
-        for out_channels, kernel, step in zip(output_channels, kernel_size, stride):
+        for out_channels, kernel, step in zip(CNN_CHANNELS, CNN_KERNELS, CNN_STRIDES, strict=True):
             layers += [
                 nn.Conv2d(in_channels, out_channels, kernel, step, kernel // 2),
                 nn.ELU(),
@@ -75,7 +73,7 @@ class SpatialSoftmaxCNN(nn.Module):
         with torch.no_grad():
             probe = torch.zeros(1, channels, height, width)
             out_height, out_width = self.conv(probe).shape[-2:]
-        self.head = SpatialSoftmax(in_channels, out_height, out_width, temperature)
+        self.head = SpatialSoftmax(in_channels, out_height, out_width)
         self.out_dim = self.head.out_dim
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:

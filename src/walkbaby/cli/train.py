@@ -8,8 +8,12 @@ from pathlib import Path
 import torch
 
 from walkbaby.rl.export import export_actor
-from walkbaby.rl.runner import Runner, TrainCfg
-from walkbaby.tasks import make_env, task_ids
+from walkbaby.rl.runner import Runner
+from walkbaby.rl.runner import TrainCfg
+from walkbaby.tasks import make_env
+from walkbaby.tasks import task_ids
+from walkbaby.tasks.pick_cube import DOMAIN_RANDOMIZATION
+from walkbaby.tasks.pick_cube import PickCubeConfig
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -23,6 +27,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--save-interval", type=int, default=100)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--dr",
+        action="store_true",
+        help=(
+            "widen the scene randomization (docs/task-design/pick-cube.md section 9); "
+            "the scene is drawn once per episode either way"
+        ),
+    )
     parser.add_argument(
         "--export-onnx",
         type=Path,
@@ -43,7 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg.ppo.num_steps = args.num_steps
 
-    env = make_env(args.task, seed=cfg.seed)
+    config = PickCubeConfig(randomization=DOMAIN_RANDOMIZATION) if args.dr else None
+    env = make_env(args.task, seed=cfg.seed, config=config)
     runner = Runner(env, cfg)
     if args.checkpoint is not None:
         runner.load(args.checkpoint, resume=args.resume)

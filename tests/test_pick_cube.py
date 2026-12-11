@@ -8,14 +8,18 @@ scene's parameterization.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import mujoco
 import numpy as np
 import pytest
 
 from walkbaby.scene import assemble
-from walkbaby.scene import bin
 from walkbaby.scene import ground
+from walkbaby.scene import material as material_module
 from walkbaby.scene import so101
+from walkbaby.scene import trash
+from walkbaby.scene.trash import designs
 from walkbaby.tasks import pick_cube
 
 
@@ -68,9 +72,9 @@ def test_training_observations_are_noisy(train_env):
 
 
 def test_actor_observation_does_not_depend_on_the_cube(env):
-    """The target is told apart by colour, so the actor must not be told where it is."""
+    """The cube's pose is drawn with the scene, so the actor must not be told it."""
     before = env._observe()
-    address = env._cube_qpos[env.config.scene.target]
+    address = env._cube_qpos
     env.data.qpos[address : address + 3] += 0.05
     mujoco.mj_forward(env.model, env.data)
     after = env._observe()
@@ -99,19 +103,125 @@ def test_reset_puts_the_arm_at_home(env):
     assert np.allclose(env.data.qvel, 0.0)
 
 
-def test_reset_keeps_the_cubes_inside_their_spawn_range(env):
+def test_reset_keeps_the_cube_inside_its_spawn_range(env):
     env.reset()
-    for name, address in env._cube_qpos.items():
-        spec = env._cubes[name]
-        spawn = np.array([
-            spec.position[0],
-            spec.position[1],
-            env.config.scene.table_height + spec.size / 2.0,
-        ])
-        offset = env.data.qpos[address : address + 3] - spawn
-        assert abs(offset[0]) <= spec.position_range[0] + 1e-9
-        assert abs(offset[1]) <= spec.position_range[1] + 1e-9
-        assert abs(offset[2]) <= 1e-9
+    (x_low, x_high), (y_low, y_high) = pick_cube.CUBE_POSITION_RANGE
+    position = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
+    assert x_low <= position[0] <= x_high
+    assert y_low <= position[1] <= y_high
+    assert position[2] == pytest.approx(env._cube.size / 2.0)
+
+
+def test_reset_keeps_the_trash_inside_its_spawn_range(env):
+    env.reset()
+    (x_low, x_high), (y_low, y_high) = pick_cube.TRASH_POSITION_RANGE
+    x, y = env._trash.position
+    assert x_low <= x <= x_high
+    assert y_low <= y <= y_high
+
+
+def test_a_reset_does_not_redraw_the_scene(env):
+    """A reset restores the state; it must not draw a new scene."""
+    env.reset()
+    first = (env._cube.position, env._trash.position, env._cube.color)
+    env.reset()
+    env.step(np.zeros(env.action_dim))
+    env.reset()
+    assert (env._cube.position, env._trash.position, env._cube.color) == first
+
+
+def test_a_reset_restores_the_cube_where_it_started(env):
+    """The cube goes back to the spot the scene drew it in."""
+    env.reset()
+    first = env.data.qpos[env._cube_qpos : env._cube_qpos + 7].copy()
+    env.data.qpos[env._cube_qpos : env._cube_qpos + 3] += 0.05
+    env.reset()
+    assert np.allclose(env.data.qpos[env._cube_qpos : env._cube_qpos + 7], first)
+
+
+def test_a_terminated_step_does_not_reset_the_environment(env):
+    """A step never resets: the environment stays where the episode ended."""
+    env.reset()
+    # Drop the cube through the floor so the episode ends on the next step.
+    env.data.qpos[env._cube_qpos + 2] = -1.0
+    mujoco.mj_forward(env.model, env.data)
+    _, _, terminated, _, causes = env.step(np.zeros(env.action_dim))
+    assert terminated and causes["cube_dropped"]
+    # The cube is still below the floor: no reset put it back.
+    assert env.data.qpos[env._cube_qpos + 2] < 0.0
+    assert env._step_count == 1
+    # An explicit reset brings it back.
+    env.reset()
+    assert env.data.qpos[env._cube_qpos + 2] == pytest.approx(env._cube.size / 2.0)
+    assert env._step_count == 0
+
+
+def test_step_idle_advances_the_physics_without_an_action(env):
+    """The viewer steps through the physics with no action at all."""
+    env.reset()
+    before = env.data.qpos[env._joint_qpos].copy()
+    _, rewards, terminated, truncated, causes = env.step_idle()
+    assert env._step_count == 1
+    assert not terminated and not truncated
+    assert set(rewards) == set(pick_cube.REWARD_WEIGHTS)
+    assert set(causes) == {
+        "success",
+        "cube_dropped",
+        "ee_workspace_collision",
+        "nan",
+    }
+    # The arm held its pose, so the joints barely moved.
+    assert np.allclose(env.data.qpos[env._joint_qpos], before, atol=1e-3)
+
+
+def test_step_idle_does_not_reset_the_environment(env):
+    """An idle step ends an episode without resetting it."""
+    env.reset()
+    env.data.qpos[env._cube_qpos + 2] = -1.0
+    mujoco.mj_forward(env.model, env.data)
+    _, _, terminated, _, causes = env.step_idle()
+    assert terminated and causes["cube_dropped"]
+    assert env.data.qpos[env._cube_qpos + 2] < 0.0
+    env.reset()
+    assert env.data.qpos[env._cube_qpos + 2] == pytest.approx(env._cube.size / 2.0)
+
+
+def test_a_truncated_step_does_not_reset_the_environment(env):
+    """A timeout ends the episode without resetting it either."""
+    env.reset()
+    limit = env.max_episode_steps
+    env.max_episode_steps = 1
+    try:
+        _, _, terminated, truncated, _ = env.step(np.zeros(env.action_dim))
+    finally:
+        env.max_episode_steps = limit
+    assert truncated and not terminated
+    assert env._step_count == 1
+
+
+def test_randomize_scene_draws_a_new_scene(env):
+    """Drawing a scene is explicit, and it changes the scene."""
+    env.randomize_scene()
+    first = (env._cube.position, env._trash.position, env._cube.color)
+    env.randomize_scene()
+    assert (env._cube.position, env._trash.position, env._cube.color) != first
+
+
+def test_the_cube_and_the_trash_cannot_spawn_into_each_other(env):
+    """The two spawn boxes are disjoint, so no draw can put one inside the other."""
+    cube_edge = pick_cube.CUBE_POSITION_RANGE[1][1] + env._cube.size / 2.0
+    trash_edge = pick_cube.TRASH_POSITION_RANGE[1][0] - (
+        env._trash.inner / 2.0 + env._trash.wall
+    )
+    assert cube_edge < trash_edge
+
+
+def test_the_cube_colour_is_drawn_with_the_scene(env):
+    """A random colour is what keeps the policy looking at the picture."""
+    env.randomize_scene()
+    first = env._cube.color
+    env.randomize_scene()
+    assert env._cube.color != first
 
 
 def test_fingertip_friction_does_not_accumulate_across_resets(env):
@@ -159,80 +269,137 @@ def test_curriculum_only_raises_the_joint_velocity_penalty():
 def test_every_ground_style_is_compiled_in(model):
     """The style has to be switchable in place, so all of them are compiled."""
     for style in ground.STYLES:
-        material = mujoco.mj_name2id(
-            model,
-            mujoco.mjtObj.mjOBJ_MATERIAL,
-            f"{ground.ENTITY_PREFIX}/{ground.material_name(style)}",
+        style_material = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_MATERIAL, ground.material_name(style)
         )
-        assert material >= 0, f"the ground has no {style!r} material"
+        assert style_material >= 0, f"the ground has no {style!r} material"
 
 
 def test_the_ground_style_can_be_switched_in_place(model):
     geom = mujoco.mj_name2id(
-        model, mujoco.mjtObj.mjOBJ_GEOM, f"{ground.ENTITY_PREFIX}/{ground.GROUND_GEOM}"
+        model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()
     )
     before = model.geom_matid[geom]
     ground.set_style(model, "wood")
     assert model.geom_matid[geom] != before
     assert model.geom_matid[geom] == mujoco.mj_name2id(
-        model,
-        mujoco.mjtObj.mjOBJ_MATERIAL,
-        f"{ground.ENTITY_PREFIX}/{ground.material_name('wood')}",
+        model, mujoco.mjtObj.mjOBJ_MATERIAL, ground.material_name("wood")
     )
+    assert ground.active_style(model) == "wood"
 
 
 def test_the_ground_is_large_enough_for_the_whole_scene(model):
     """Everything has to stand on the ground, so it has to be big."""
     geom = mujoco.mj_name2id(
-        model, mujoco.mjtObj.mjOBJ_GEOM, f"{ground.ENTITY_PREFIX}/{ground.GROUND_GEOM}"
+        model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()
     )
     assert model.geom_size[geom][0] >= 1.0
     assert model.geom_size[geom][1] >= 1.0
 
 
-def test_every_bin_design_is_compiled_in(model):
-    for design in bin.DESIGNS:
-        body = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_BODY, f"{bin.prefix(design)}{bin.body_name(design)}"
+def test_only_the_configured_trash_design_is_compiled_in(model):
+    """A scene holds exactly one trash can."""
+    design = assemble.SceneConfig().trash.design
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(design)) >= 0
+    for other in designs.DESIGNS:
+        if other != design:
+            assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(other)) < 0
+
+
+def test_the_trash_position_is_written_into_the_model(model):
+    """The trash can may drift per episode, so its spot has to reach the model."""
+    spec = replace(assemble.SceneConfig().trash, position=(0.21, 0.05))
+    trash.set_position(model, spec)
+    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(spec.design))
+    assert model.body_pos[body][0] == pytest.approx(spec.position[0])
+    assert model.body_pos[body][1] == pytest.approx(spec.position[1])
+    assert model.body_pos[body][2] == pytest.approx(0.0)
+
+
+def test_the_scene_holds_one_cube(model):
+    cubes = [
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom)
+        for geom in range(model.ngeom)
+        if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").endswith(
+            f"/{assemble.CUBE_GEOM}"
         )
-        assert body >= 0, f"the scene has no {design!r} bin"
+    ]
+    assert cubes == [f"{assemble.DEFAULT_CUBE.name}/{assemble.CUBE_GEOM}"]
 
 
-def test_only_one_bin_design_stands_on_the_table(model):
-    """The designs that are not in use are moved out of the scene."""
-    on_table = []
-    for design in bin.DESIGNS:
-        body = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_BODY, f"{bin.prefix(design)}{bin.body_name(design)}"
-        )
-        if model.body_pos[body][2] > -1.0:
-            on_table.append(design)
-    assert on_table == [assemble.SceneConfig().bin.design]
-
-
-def test_the_bin_can_switch_design_in_place(model):
-    def height(design: str) -> float:
-        body = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_BODY, f"{bin.prefix(design)}{bin.body_name(design)}"
-        )
-        return float(model.body_pos[body][2])
-
-    before = height("round_bin")
-    bin.set_active(model, bin.BinSpec(design="round_bin"), 0.75)
-    assert before < 0.0
-    assert height("round_bin") == pytest.approx(0.75)
-
-
-def test_the_bin_size_is_written_into_the_model():
-    """A bigger bin has to be bigger in the model, not only in the config."""
-    spec = bin.BinSpec(design="open_box", inner=0.12)
-    model = assemble.build_model(assemble.SceneConfig(bin=spec))
-    bin.set_geometry(model, spec)
-    wall = mujoco.mj_name2id(
-        model, mujoco.mjtObj.mjOBJ_GEOM, f"{bin.prefix('open_box')}wall_px"
-    )
-    # The wall stands half the clear width away from the bin's centre.
+def test_the_trash_size_is_written_into_the_model():
+    """A bigger trash can has to be bigger in the model, not only in the config."""
+    spec = trash.TrashSpec(design="open_box", inner=0.12)
+    model = assemble.build_model(assemble.SceneConfig(trash=spec))
+    trash.set_geometry(model, spec)
+    wall = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name("open_box", "wall_px"))
+    # The wall stands half the clear width away from the trash can's centre.
     assert model.geom_pos[wall][0] == pytest.approx(spec.inner / 2.0 + spec.wall / 2.0)
+
+
+def test_the_trash_stands_upright():
+    """The trash can has a front, so it must never end up tilted or upside down."""
+    spec = trash.TrashSpec(design="open_box")
+    model = assemble.build_model(assemble.SceneConfig(trash=spec))
+    trash.set_position(model, spec)
+    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name("open_box"))
+    assert model.body_quat[body] == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+
+def test_the_trash_front_faces_the_arm():
+    """The low wall of the low-front trash can is on the side the robot comes from."""
+    spec = trash.TrashSpec(design="low_front")
+    model = assemble.build_model(assemble.SceneConfig(trash=spec))
+
+    def top(wall: str) -> float:
+        geom = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name("low_front", wall)
+        )
+        return float(model.geom_pos[geom][2] + model.geom_size[geom][2])
+
+    assert top("wall_nx") < top("wall_px")
+
+
+def test_the_trash_is_a_woven_surface():
+    """Every trash can geom has to carry the weave, or it looks like a painted box."""
+    spec = assemble.SceneConfig().trash
+    model = assemble.build_model(assemble.SceneConfig(trash=spec))
+    material = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MATERIAL, trash.MATERIAL_NAME)
+    assert material >= 0, "the scene has no surface for the trash can"
+    assert model.mat_texid[material][material_module.RGB_ROLE] >= 0, "the surface has no texture"
+    for geom in trash.geoms(spec):
+        index = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name(spec.design, geom.name)
+        )
+        assert model.geom_matid[index] == material
+
+
+def test_the_floor_is_the_workspace():
+    """There is no table: the arm, the cube and the trash can stand on the floor."""
+    model = assemble.build_model(assemble.SceneConfig())
+    floor = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()
+    )
+    assert floor >= 0, "the scene has no floor"
+
+
+def test_every_ground_style_carries_a_photograph(model):
+    """A style without a texture would render as a flat colour."""
+    for style in ground.STYLES:
+        style_material = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_MATERIAL, ground.material_name(style)
+        )
+        texture = model.mat_texid[style_material][material_module.RGB_ROLE]
+        assert texture >= 0, f"the {style!r} ground has no photograph"
+        assert model.tex_height[texture] >= 512
+
+
+def test_the_ground_is_not_dimmed_by_its_own_colour(model):
+    """The photograph carries the colour, so the geom must not tint it."""
+    floor = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()
+    )
+    assert np.allclose(model.geom_rgba[floor][:3], 1.0)
 
 
 def test_the_cube_size_is_written_into_the_model():
@@ -261,7 +428,7 @@ def test_the_robot_can_be_repainted():
 
 def test_collision_geoms_are_hidden_and_the_floor_is_always_drawn(model):
     floor = mujoco.mj_name2id(
-        model, mujoco.mjtObj.mjOBJ_GEOM, f"{ground.ENTITY_PREFIX}/{ground.GROUND_GEOM}"
+        model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()
     )
     assert model.geom_group[floor] == assemble.RENDER_GROUP_ALWAYS
     collision = [
@@ -269,7 +436,7 @@ def test_collision_geoms_are_hidden_and_the_floor_is_always_drawn(model):
         if model.geom_contype[geom] > 0
         and model.geom_group[geom] != assemble.RENDER_GROUP_HIDDEN
     ]
-    # The cubes and the table collide and must stay visible; the arm's own
+    # The cubes and the floor collide and must stay visible; the arm's own
     # collision geoms must not.
     hidden = [
         geom for geom in range(model.ngeom)
@@ -280,7 +447,7 @@ def test_collision_geoms_are_hidden_and_the_floor_is_always_drawn(model):
         model.geom_group[geom] != assemble.RENDER_GROUP_HIDDEN
         for geom in collision
         if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").startswith(
-            ("target_cube/", "workspace/")
+            ("target_cube/", "ground/")
         )
     )
 
