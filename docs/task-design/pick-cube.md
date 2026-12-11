@@ -51,7 +51,7 @@ Because the target is identified by **colour**, the policy must use the camera; 
 
 ### 2.4 Actuators — the model's own STS3215
 
-**[confirmed]** The task drives the arm model's own XML actuators, one per joint, named `robot/<joint>`. They are position servos with the STS3215 gains of §2.1, and every one of them is `ctrllimited`. No DC-motor model is layered on top.
+**[confirmed]** The task drives the arm model's own XML actuators, one per joint, named `<joint>`. They are position servos with the STS3215 gains of §2.1, and every one of them is `ctrllimited`. No DC-motor model is layered on top.
 
 **[proposed]** A later fidelity upgrade can replace them with a motor model seeded with the parameters `better-actuator-models` publishes for `feetech_sts3215_7_4V` / `m6`. BAM itself is not a dependency — it pins `mjlab`, `mujoco-warp` and `warp-lang`, none of which this repository uses.
 

@@ -1,14 +1,17 @@
 """The SO-101 arm.
 
-The model is MuJoCo Menagerie's ``robotstudio_so101`` (Apache-2.0), vendored
+The model is MuJoCo Menagerie's "robotstudio_so101" (Apache-2.0), vendored
 unchanged in this directory together with its LICENSE. Its joint and actuator
-names are identical to LeRobot's ``so101_follower``, so no name translation is
-needed on deployment.
+names are identical to LeRobot's "so101_follower", so no name translation is
+needed on deployment: the scene addresses the arm by the very names LeRobot
+drives.
+
+The scene file includes the arm as "so101/so101_fragment.xml", a copy of the
+vendored model that scripts/generate_scene_fragments.py writes from it, so the
+arm cannot drift from the file it came from.
 
 Everything the task code needs to address the arm is here: the element names,
 the HOME pose and the joint and geom patterns. Nothing is addressed by index.
-The arm is attached to the scene with the prefix ``robot/``, so every element
-below is addressed as ``robot/<name>`` in the compiled model.
 """
 
 import math
@@ -19,8 +22,8 @@ import mujoco
 SO101_XML: Path = Path(__file__).parent / "so101.xml"
 assert SO101_XML.exists(), f"missing SO-101 model: {SO101_XML}"
 
-ENTITY_PREFIX = "robot"
-"""Prefix the arm's elements carry in the assembled scene."""
+FRAGMENT_XML: Path = Path(__file__).parent / "so101_fragment.xml"
+"""The arm as the scene file includes it."""
 
 ##
 # Names. Selectors in observations, actions and rewards use these patterns;
@@ -40,6 +43,9 @@ ALL_JOINTS: tuple[str, ...] = (*ARM_JOINTS, GRIPPER_JOINT)
 # Site at the fingertips, used as the end-effector reference for reaching.
 GRASP_SITE = "gripperframe"
 
+# The scene's only camera: the wrist camera the policy looks through.
+WRIST_CAMERA = "wrist_cam"
+
 # Fingertip pads and tips: the geoms that actually touch the cube. The jaw
 # bodies (fixed_jaw_box1/2, moving_jaw_box1) are deliberately excluded.
 FINGERTIP_GEOMS = (
@@ -57,6 +63,9 @@ MOVING_TIP_GEOMS: tuple[str, ...] = (
 )
 # The gripper subtree: fixed jaw, moving jaw and the wrist camera mount.
 GRIPPER_BODY = "gripper"
+
+# The body the whole arm hangs off, and the subtree the contact sensors watch.
+ARM_BODY = "base"
 
 ##
 # Initial state. Arm folded above the floor with the gripper half open, so a
@@ -88,11 +97,6 @@ HOME_JOINT_POS: dict[str, float] = {
 ##
 
 
-def get_spec() -> mujoco.MjSpec:
+def get_spec():
     """The arm's own spec, as it is vendored."""
     return mujoco.MjSpec.from_file(str(SO101_XML))
-
-
-def name(element: str) -> str:
-    """The arm's element name as it appears in the assembled scene."""
-    return f"{ENTITY_PREFIX}/{element}"

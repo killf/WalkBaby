@@ -65,12 +65,15 @@ WalkBaby/
 │   └── pick-cube-policy-architecture.drawio
 ├── src/walkbaby/
 │   ├── scene/
-│   │   ├── assemble.py              # MjSpec assembly, solver options, render buckets,
-│   │   │                            # SceneConfig and RandomizationConfig
+│   │   ├── pick_cube.xml            # THE SCENE: one MJCF file MuJoCo can load on its own
+│   │   ├── assemble.py              # loads that file, writes the configuration into the
+│   │   │                            # model, render buckets, SceneConfig, RandomizationConfig
+│   │   ├── fragments.py             # writes the two files the scene file includes
 │   │   ├── render.py                # wrist-camera rendering with bucket culling
-│   │   ├── material.py              # binding a material's texture to the RGB role
+│   │   ├── material.py              # the RGB role a textured surface reads its colour from
 │   │   ├── so101/                   # Menagerie SO-101: MJCF + STL + LICENSE (Apache-2.0),
-│   │   │                            # and the arm's names and HOME pose in __init__.py
+│   │   │                            # the fragment the scene includes, and the arm's names
+│   │   │                            # and HOME pose in __init__.py
 │   │   ├── ground/                  # the ground the scene stands on: ten photographic
 │   │   │                            # styles, its size and its materials
 │   │   └── trash/                   # the trash can the cube goes into: the designs,
@@ -94,7 +97,7 @@ WalkBaby/
 
 Dependencies point one way: `cli` → `rl` → `tasks` → `scene` → `mujoco`.
 
-- `scene/` owns the model: `assemble.py` builds it from a `SceneConfig`, `render.py` draws the wrist camera, and each scene part (`so101/`, `ground/`, `trash/`) carries its own parameters.
+- `scene/` owns the model: `pick_cube.xml` describes the scene, `assemble.py` loads it and writes the configuration into the compiled model, `render.py` draws the wrist camera, and each scene part (`so101/`, `ground/`, `trash/`) carries its own parameters.
 - `tasks/` owns the MDP: `PickCubeEnv` owns the model, the physics, the camera and the episode loop, and holds its own rewards, terminations and randomization as methods — there is no separate reward module, so a reward cannot drift away from the task that uses it.
 - `tests/` depends on `tasks` and `scene` only, and needs no GPU.
 - Nothing in `src/walkbaby/` imports LeRobot. The ONNX file and the observation/action contract are the only interface to the deployment side.

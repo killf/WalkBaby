@@ -42,15 +42,25 @@ one the wheels ship there), `egl` or `osmesa` on Linux.
 
 ## Repo map
 
-- `src/walkbaby/scene/assemble.py` — assembles the scene with `MjSpec`, sets every
-  solver option explicitly, sorts the geoms into render buckets and owns the
+- `src/walkbaby/scene/pick_cube.xml` — **the scene**. One MJCF file that
+  describes the whole scene: the solver options, the arm, the floor, the cube,
+  the trash can, the lights and the contact sensors. MuJoCo loads it on its
+  own, without this package.
+- `src/walkbaby/scene/assemble.py` — loads that file, writes the configuration
+  into the compiled model, sorts the geoms into render buckets and owns the
   scene's configuration (`SceneConfig`, `RandomizationConfig`).
+- `src/walkbaby/scene/fragments.py` — writes the two files the scene file
+  includes: the arm and the trash can, both from their own source.
+- `scripts/generate_scene_fragments.py` — writes those two files; `--check`
+  fails when they are out of date.
 - `src/walkbaby/scene/render.py` — wrist-camera rendering with bucket culling.
-- `src/walkbaby/scene/material.py` — binding a material's texture to the RGB role,
-  which every textured surface in the scene needs.
+- `src/walkbaby/scene/material.py` — the RGB role every textured surface reads
+  its diffuse colour from.
 - `src/walkbaby/scene/so101/` — MuJoCo Menagerie `robotstudio_so101`, vendored
-  unchanged with its LICENSE; `__init__.py` holds the arm's names, HOME pose and
-  joint / geom / site patterns.
+  unchanged with its LICENSE, plus `so101_fragment.xml`, the copy of it the
+  scene includes (its bodies, its defaults and its servos — no file paths, see
+  the invariants); `__init__.py` holds the arm's names, HOME pose and joint /
+  geom / site patterns.
 - `src/walkbaby/scene/ground/` — the ground the whole scene stands on: ten
   photographic styles in `textures.py`, the vendored CC0 photographs and their
   licence in `assets/`, the sizes and the material bindings in `__init__.py`.
@@ -85,9 +95,19 @@ observation/action contract are the only interface to the deployment side.
   33.3 Hz. LeRobot's environments declare `fps: 30` and the real driver's loop
   ceiling is 30 Hz, so training and deployment share one rate with no
   resampling. Changing it means retraining.
-- **`MjSpec.attach` resolves option conflicts in favour of the parent.** Every
-  solver option the task depends on is set explicitly in `scene/assemble.py`;
-  leaving one out silently falls back to MuJoCo's default. `tests/` locks them.
+- **Every solver option the task depends on is written in the scene file.** An
+  included file's `<option>` overrides the scene's, and an included file's
+  `<compiler>` is ignored — so the arm's fragment carries neither, and the
+  scene file sets the timestep, the solver iterations, the cone and the
+  integrator itself. Leaving one out silently falls back to MuJoCo's default.
+  `tests/` locks them.
+- **Every file path in the scene file is relative to the scene file.** MuJoCo
+  resolves the assets of an included file twice — against the including file's
+  directory and once more against the model's own directory — so a mesh or a
+  texture declared in an included file is only found when the scene is loaded
+  by an absolute path. That is why the arm's meshes and materials live in the
+  scene file and only its bodies, defaults and servos are included. Moving a
+  file path into an included file breaks `mujoco.MjModel.from_xml_path("src/walkbaby/scene/pick_cube.xml")`.
 - **Obs normalization is ON** → the normalizer must be baked into the exported
   ONNX. In-sim play hides the bug (it applies the normalizer anyway), so never
   hand-convert a checkpoint.
@@ -125,9 +145,11 @@ observation/action contract are the only interface to the deployment side.
 
 ## The scene is a parameter
 
-The scene is described by `SceneConfig` and randomized by `RandomizationConfig`;
-the environment applies the randomization to the compiled model in place. The
-parameters that exist:
+The scene itself is one file, `scene/pick_cube.xml`: the arm, the floor, the
+cube, the trash can, the lights, the sensors and every solver option. The
+environment loads it and randomizes it in place — `SceneConfig` says what one
+particular run wants from that scene, `RandomizationConfig` says how far it may
+drift. The parameters that exist:
 
 | What | Where | How it is randomized |
 | --- | --- | --- |
@@ -136,7 +158,7 @@ parameters that exist:
 | Cube colour | `CubeSpec.color` | a random hue over the whole circle, every scene drawn |
 | Trash can position | `TRASH_POSITION_RANGE` in the task | every scene drawn |
 | Trash can size, colour | `TrashSpec` | every scene drawn, under `--dr` |
-| Trash can design | `TrashSpec.design` | fixed: a scene compiles the one design it names |
+| Trash can design | `TrashSpec.design` | fixed: the scene file names the one design it compiles, and another design is another scene |
 | Ground style | `SceneConfig.ground_style` | one of the ten styles, every scene drawn |
 | Robot colour | `SceneConfig.robot_color` | hue, every scene drawn |
 

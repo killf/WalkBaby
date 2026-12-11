@@ -16,11 +16,13 @@ import pytest
 
 from walkbaby.scene import assemble
 from walkbaby.scene import ground
-from walkbaby.scene import material as material_module
 from walkbaby.scene import so101
 from walkbaby.scene import trash
 from walkbaby.scene.trash import designs
 from walkbaby.tasks import pick_cube
+
+RGB_ROLE = 1
+"""The texture slot the renderer reads a material's diffuse colour from."""
 
 
 @pytest.fixture(scope="module")
@@ -298,19 +300,23 @@ def test_the_ground_is_large_enough_for_the_whole_scene(model):
 
 
 def test_only_the_configured_trash_design_is_compiled_in(model):
-    """A scene holds exactly one trash can."""
-    design = assemble.SceneConfig().trash.design
-    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(design)) >= 0
-    for other in designs.DESIGNS:
-        if other != design:
-            assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(other)) < 0
+    """A scene holds exactly one trash can, and it is the one that was asked for."""
+    spec = assemble.SceneConfig().trash
+    compiled = {
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom)
+        for geom in range(model.ngeom)
+        if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").startswith(
+            trash.GEOM_PREFIX
+        )
+    }
+    assert compiled == {trash.geom_name(geom.name) for geom in trash.geoms(spec)}
 
 
 def test_the_trash_position_is_written_into_the_model(model):
     """The trash can may drift per episode, so its spot has to reach the model."""
     spec = replace(assemble.SceneConfig().trash, position=(0.21, 0.05))
     trash.set_position(model, spec)
-    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(spec.design))
+    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.BODY_NAME)
     assert model.body_pos[body][0] == pytest.approx(spec.position[0])
     assert model.body_pos[body][1] == pytest.approx(spec.position[1])
     assert model.body_pos[body][2] == pytest.approx(0.0)
@@ -321,10 +327,10 @@ def test_the_scene_holds_one_cube(model):
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom)
         for geom in range(model.ngeom)
         if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").endswith(
-            f"/{assemble.CUBE_GEOM}"
+            assemble.CUBE_GEOM
         )
     ]
-    assert cubes == [f"{assemble.DEFAULT_CUBE.name}/{assemble.CUBE_GEOM}"]
+    assert cubes == [assemble.CUBE_GEOM]
 
 
 def test_the_trash_size_is_written_into_the_model():
@@ -332,7 +338,7 @@ def test_the_trash_size_is_written_into_the_model():
     spec = trash.TrashSpec(design="open_box", inner=0.12)
     model = assemble.build_model(assemble.SceneConfig(trash=spec))
     trash.set_geometry(model, spec)
-    wall = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name("open_box", "wall_px"))
+    wall = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name("wall_px"))
     # The wall stands half the clear width away from the trash can's centre.
     assert model.geom_pos[wall][0] == pytest.approx(spec.inner / 2.0 + spec.wall / 2.0)
 
@@ -342,7 +348,7 @@ def test_the_trash_stands_upright():
     spec = trash.TrashSpec(design="open_box")
     model = assemble.build_model(assemble.SceneConfig(trash=spec))
     trash.set_position(model, spec)
-    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name("open_box"))
+    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, trash.BODY_NAME)
     assert model.body_quat[body] == pytest.approx((1.0, 0.0, 0.0, 0.0))
 
 
@@ -353,7 +359,7 @@ def test_the_trash_front_faces_the_arm():
 
     def top(wall: str) -> float:
         geom = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name("low_front", wall)
+            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name(wall)
         )
         return float(model.geom_pos[geom][2] + model.geom_size[geom][2])
 
@@ -366,10 +372,10 @@ def test_the_trash_is_a_woven_surface():
     model = assemble.build_model(assemble.SceneConfig(trash=spec))
     material = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MATERIAL, trash.MATERIAL_NAME)
     assert material >= 0, "the scene has no surface for the trash can"
-    assert model.mat_texid[material][material_module.RGB_ROLE] >= 0, "the surface has no texture"
+    assert model.mat_texid[material][RGB_ROLE] >= 0, "the surface has no texture"
     for geom in trash.geoms(spec):
         index = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name(spec.design, geom.name)
+            model, mujoco.mjtObj.mjOBJ_GEOM, trash.geom_name(geom.name)
         )
         assert model.geom_matid[index] == material
 
@@ -389,7 +395,7 @@ def test_every_ground_style_carries_a_photograph(model):
         style_material = mujoco.mj_name2id(
             model, mujoco.mjtObj.mjOBJ_MATERIAL, ground.material_name(style)
         )
-        texture = model.mat_texid[style_material][material_module.RGB_ROLE]
+        texture = model.mat_texid[style_material][RGB_ROLE]
         assert texture >= 0, f"the {style!r} ground has no photograph"
         assert model.tex_height[texture] >= 512
 
@@ -404,11 +410,11 @@ def test_the_ground_is_not_dimmed_by_its_own_colour(model):
 
 def test_the_cube_size_is_written_into_the_model():
     """A bigger cube has to be bigger in the model and keep its inertia."""
-    spec = assemble.CubeSpec(name="target_cube", size=0.040, mass=0.010)
+    spec = assemble.CubeSpec(size=0.040, mass=0.010)
     model = assemble.build_model(assemble.SceneConfig())
     assemble.set_cube_size(model, spec)
-    geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "target_cube/cube_geom")
-    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "target_cube/cube")
+    geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, assemble.CUBE_GEOM)
+    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, assemble.CUBE_BODY)
     assert model.geom_size[geom][0] == pytest.approx(spec.size / 2.0)
     assert model.body_inertia[body][0] == pytest.approx(spec.mass * spec.size**2 / 6.0)
 
@@ -446,9 +452,8 @@ def test_collision_geoms_are_hidden_and_the_floor_is_always_drawn(model):
     assert all(
         model.geom_group[geom] != assemble.RENDER_GROUP_HIDDEN
         for geom in collision
-        if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").startswith(
-            ("target_cube/", "ground/")
-        )
+        if (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "")
+        in (assemble.CUBE_GEOM, ground.geom_name())
     )
 
 
@@ -472,5 +477,5 @@ def test_scene_options_are_explicit(model):
 
 def test_joints_and_actuators_are_addressed_by_name(model):
     for joint in so101.ALL_JOINTS:
-        assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, so101.name(joint)) >= 0
-        assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, so101.name(joint)) >= 0
+        assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, joint) >= 0
+        assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, joint) >= 0

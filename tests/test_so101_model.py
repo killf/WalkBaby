@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from walkbaby.scene import assemble
+from walkbaby.scene import ground
 from walkbaby.scene import so101
 from walkbaby.scene import trash
 
@@ -92,14 +93,14 @@ def test_arm_mass_is_not_the_inflated_urdf_value(arm_model):
 
 
 def test_scene_has_a_floor_a_trash_and_the_wrist_camera(scene_model):
-    assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_GEOM, "ground/floor") >= 0
+    assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_GEOM, ground.geom_name()) >= 0
     cameras = [
         mujoco.mj_id2name(scene_model, mujoco.mjtObj.mjOBJ_CAMERA, i)
         for i in range(scene_model.ncam)
     ]
-    assert cameras == [so101.name("wrist_cam")]
+    assert cameras == [so101.WRIST_CAMERA]
     design = assemble.SceneConfig().trash.design
-    assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_BODY, trash.body_name(design)) >= 0
+    assert mujoco.mj_name2id(scene_model, mujoco.mjtObj.mjOBJ_BODY, trash.BODY_NAME) >= 0
 
 
 def test_trash_inner_width_holds_the_cube(scene_model):
@@ -108,8 +109,8 @@ def test_trash_inner_width_holds_the_cube(scene_model):
     assert inner_half > assemble.DEFAULT_CUBE.size / 2.0
     data = mujoco.MjData(scene_model)
     mujoco.mj_forward(scene_model, data)
-    px = _geom_pos(scene_model, data, f"{trash.prefix(spec.design)}wall_px")
-    nx = _geom_pos(scene_model, data, f"{trash.prefix(spec.design)}wall_nx")
+    px = _geom_pos(scene_model, data, trash.geom_name("wall_px"))
+    nx = _geom_pos(scene_model, data, trash.geom_name("wall_nx"))
     assert px[0] - nx[0] == pytest.approx(spec.inner + spec.wall, abs=1e-6)
 
 

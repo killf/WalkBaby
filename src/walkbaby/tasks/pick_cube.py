@@ -182,7 +182,7 @@ class PickCubeEnv:
         self.data = mujoco.MjData(self.model)
         self.renderer = (
             render_mod.CameraRenderer(
-                self.model, so101.name("wrist_cam"), *self.config.scene.image_size
+                self.model, so101.WRIST_CAMERA, *self.config.scene.image_size
             )
             if render
             else None
@@ -198,7 +198,7 @@ class PickCubeEnv:
         self._previous_action = np.zeros(self.action_dim)
         self._step_count = 0
 
-        joints = tuple(so101.name(joint) for joint in so101.ALL_JOINTS)
+        joints = so101.ALL_JOINTS
         self._joint_qpos, self._joint_dof = self._joint_addresses(joints)
         joint_ids = self._joint_ids(joints)
         self._lower = self.model.jnt_range[joint_ids, 0]
@@ -211,12 +211,12 @@ class PickCubeEnv:
         )
         self._home = np.array([so101.HOME_JOINT_POS[joint] for joint in so101.ALL_JOINTS])
 
-        self._cube_qpos = self._cube_address(self.config.scene.cube.name)
+        self._cube_qpos = self._cube_address()
         self._target_body = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_BODY, self.config.scene.cube_body()
         )
         self._grasp_site = mujoco.mj_name2id(
-            self.model, mujoco.mjtObj.mjOBJ_SITE, so101.name(so101.GRASP_SITE)
+            self.model, mujoco.mjtObj.mjOBJ_SITE, so101.GRASP_SITE
         )
         self._grasp_sensors = self._sensor_names(assemble.GRASP_SENSOR_PREFIX)
         self._collision_sensors = self._sensor_names(assemble.COLLISION_SENSOR_PREFIX)
@@ -247,11 +247,11 @@ class PickCubeEnv:
         ids = self._joint_ids(joints)
         return np.array(self.model.jnt_qposadr[ids]), np.array(self.model.jnt_dofadr[ids])
 
-    def _cube_address(self, cube: str) -> int:
+    def _cube_address(self) -> int:
         joint = mujoco.mj_name2id(
-            self.model, mujoco.mjtObj.mjOBJ_JOINT, f"{cube}/{assemble.CUBE_JOINT}"
+            self.model, mujoco.mjtObj.mjOBJ_JOINT, assemble.CUBE_JOINT
         )
-        assert joint >= 0, f"no cube named {cube!r} in the scene"
+        assert joint >= 0, "the scene has no cube"
         return int(self.model.jnt_qposadr[joint])
 
     def _sensor_names(self, prefix: str) -> tuple[str, ...]:
