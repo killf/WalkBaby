@@ -127,7 +127,7 @@ REWARD_WEIGHTS: dict[str, float] = {
 """每个权重都是正的，惩罚项本身返回 <= 0。"""
 
 REWARD_TERMS = ("reach", "grasp", "lift", "place", "success")
-"""子任务可以付账的正奖励项。"""
+"""子任务可以计分的正奖励项。"""
 
 PENALTY_TERMS = ("action_rate", "joint_pos_limits", "joint_vel_hinge")
 """惩罚项：目标里永远带着，项本身返回 <= 0。"""
@@ -142,7 +142,7 @@ assert set(REWARD_TERMS) | set(PENALTY_TERMS) == set(REWARD_WEIGHTS)
 def subtask_reward(rewards: dict[str, float], terms: tuple[str, ...]) -> float:
     """一个阶段拿到的标量奖励：它自己的正项，加上全部惩罚项。
 
-    别的阶段的正项不给，所以策略没法去刷一个属于别人的、更便宜的姿态。
+    别的阶段的正项不计入，所以策略没法去刷一个属于别人的、更便宜的姿态。
     """
     return sum(rewards[name] for name in terms) + sum(rewards[name] for name in PENALTY_TERMS)
 
@@ -193,7 +193,7 @@ class PickCubeEnv(gym.Env):
     """一个拾取立方体的环境：一条机械臂、一个立方体、一个垃圾桶。
 
     它掌管模型、物理、相机和回合记账，也掌管这个任务自己的奖励、终止条件和随机化。
-    ``info`` 里带着加权后的奖励项和结束条件，训练器据此打日志，并为某一个子任务付账。
+    ``info`` 里带着加权后的奖励项和结束条件，训练器据此打日志，并为某一个子任务计分。
     """
 
     metadata = {"render_fps": 30, "render_modes": []}
