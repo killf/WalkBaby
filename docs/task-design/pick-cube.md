@@ -6,13 +6,13 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ## 1. Goal and success definition
 
-**[confirmed]** The policy starts from a home pose, finds the single randomly coloured cube on the floor, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
+**[confirmed]** The policy starts from a home pose, finds the requested red, green, blue or yellow cube among four on the floor and points the gripper at it, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
 
 **Success criterion**: the jaws no longer pinch the cube and its centre lies inside the box's inner footprint, above the inner floor and below the wall top, all in the live box frame. A box tilted 45° or more from upright does not count. Meeting the criterion terminates the episode and pays the `success` bonus on that step. The 0.5 s hold is not implemented in the first version.
 
 Out of scope: several target cubes, stacking, snapping bricks together.
 
-The cube position is randomized and hidden from the actor. The wrist camera is its only source of target location; stage prompts do not specify a colour.
+The cube position is randomized and hidden from the actor. The wrist camera is its only source of target location; each stage prompt specifies the same target colour.
 
 ## 2. Embodiment model
 
@@ -204,9 +204,9 @@ computes exactly this from the measured joints
 (`forward_kinematics_joints_to_ee_observation`), so the deployment side has the
 same number available.
 
-In training the actor's proprioception gets uniform noise (±0.01 rad, ±1.5 rad/s); `play` mode disables it. The end-effector pose is not given extra noise: it is derived from the joints, so it inherits their noise.
+In training the actor's proprioception gets uniform noise (±0.01 rad, ±1.5 rad/s). The end-effector pose is not given extra noise: it is derived from the joints, so it inherits their noise.
 
-**[confirmed] D8, settled** The encoder is LeRobot's own, not ours: `GaussianActorPolicy` reads the wrist image with four convolutions (32 channels, 7×7/5×5/3×3/3×3, stride 2), pools the maps to a 8-wide spatial grid and projects them to the latent; the image's latent, the instruction's latent and the joint state are then concatenated, so one policy reads "move the gripper to the cube" and "carry the cube over to the trash can" as different instructions. What the repository owns is the observation contract — a 128×96 wrist frame in raw `[0, 255]` — and the camera that produces it.
+**[confirmed] D8, settled** The encoder is LeRobot's own, not ours: `GaussianActorPolicy` reads the wrist image with four convolutions (32 channels, 7×7/5×5/3×3/3×3, stride 2), pools the maps to a 8-wide spatial grid and projects them to the latent; the image's latent, the instruction's latent and the joint state are then concatenated, so one policy reads "find the red cube with the wrist camera and point the gripper at it" and "carry the red cube over to the trash can" as different instructions. What the repository owns is the observation contract — a 128×96 wrist frame in raw `[0, 255]` — and the camera that produces it.
 
 The deployment adapter resizes the real camera frames to the same 128×96 and feeds them as raw `[0, 255]` bytes. The `/255` scaling is done by LeRobot's own observation processor and has to be inside the exported graph; the deployment side must not apply it again. There is no mean/std observation normalizer in the training path yet, so there is none to bake in.
 
@@ -245,11 +245,13 @@ Control rate: **30 Hz**, matching LeRobot's environment and the real driver's 30
 
 ## 6. Reward
 
-The skeleton follows the staged reach → grasp → lift → place structure, with hard state-based gates.
+The four instructions are reach → grasp → carry → release. Each has its own rewards and completion test.
 
 | Reward term | Weight | Form | Basis |
 | --- | --- | --- | --- |
-| `reach` | +1.0 | `exp(−d²/σ_d²)·exp(−skew²/σ_a²)` on the grasp-site-to-cube distance `d` and the jaw-to-face skew, `σ_d` 0.10→0.05 and `σ_a` 1.00→0.45 on the §8 curriculum | Staged approach |
+| `search` | +0.25 | (1 + camera cosine) / 4 + visibility / 2 | Turn toward the requested cube even before it enters view |
+| `reach` | +1.0 | visibility × exp(−(aim error / cube size)²) | Find and point |
+| `approach` | +1.0 | `exp(−d²/σ_d²)·exp(−skew²/σ_a²)` on the grasp-site-to-cube distance `d` and the jaw-to-face skew, `σ_d` 0.10→0.05 and `σ_a` 1.00→0.45 on the §8 curriculum | Staged approach |
 | `grasp` | +0.5 | 1.0 while the jaws are closed on the target cube | Makes "push the cube along" worthless |
 | `lift` | +1.0 | `min(1, h / 30 mm)`, the cube's height **above the floor**, gated on `grasp` | Lift, not slide |
 | `place` | +1.0 | `exp(−d²/σ²)` on the cube's distance to the point **above the bin's rim**, `σ=0.08`, gated on `grasp` | The second half of the task |
@@ -281,34 +283,30 @@ lift reward, which is exactly what the gate is supposed to prevent. `lift` is
 therefore a ramp: `min(1, h / 30 mm)`, zero while the cube lies on the floor,
 one once it is 3 cm up, and still multiplied by the grasp gate.
 
-**`reach` measures position *and* the closing angle.** The jaws close along the
+**`reach` requires vision and pointing.** The requested cube centre must project
+inside the wrist frame and be the first object hit by the camera ray, ignoring
+the camera housing and hidden collision geometry. Aim error is the distance from
+that centre to the forward ray from the pinch site along the gripper-to-pinch
+direction. A score above 0.8 requires a miss below about 9.45 mm for a 20 mm cube.
+Neither visibility nor aim error is an actor input.
+
+**`approach` measures position *and* the closing angle.** The jaws close along the
 gripper body's x axis, and a cube pinched across a corner is unreliable: at
-more than ~30° from a face normal, 8 of 9 attempts fail. `reach` therefore
+more than ~30° from a face normal, 8 of 9 attempts fail. `approach` therefore
 multiplies the distance kernel by a second one on the angle between the closing
 direction and the cube's face normals. The cube's face normals are horizontal,
 so that one term also forces the jaws to be level — a tilted gripper only ever
 touches an edge.
 
-**`place` points above the rim.** The goal is the point over the bin at rim height
-plus half the cube, so "carry it over" means carrying it *high*: a cube dragged
-along the floor scores ~0.77 and never reaches the stage's 0.5 threshold on its
-own.
+**`place` points above the rim.** The goal is half a cube above the wall top in
+the live bin frame. The Gaussian is halved until the cube clears the rim and
+its centre has half a cube of margin inside the opening. Only a held target can
+score, and only a clear, aligned one can exceed 0.5.
 
-**What the RL actually optimizes.** One policy walks the four stages of an
-episode — reach → grasp → carry → release — and each stage pays the reward
-terms it has reached so far, plus every penalty
-(`pick_cube.subtask_reward(rewards, terms)`). The later stages' terms are never
-paid, so a policy cannot farm a cheaper reward that belongs further down the
-sequence, but the three costs above are always in the objective. The logged
-`reward/<term>` columns are the window means of the weighted values, and
-`terminated/<cause>` counts the episodes that ended on that cause inside the
-window.
-
-**A stage pays its prerequisites too.** `lift` and `place` are gated on the gripper
-holding the cube, and that grasp is taught in the previous stage. If the grasp stage
-did not also pay `reach`, the policy would wander off the cube while it was trying to
-pinch — measured on this scene: inside the grasp-stage windows `reach` fell to 0.03
-and `grasp` stayed at 0, because closing the jaws never touched anything.
+**What SAC optimizes.** Every stage includes all penalties. Reach pays search
+and pointing; grasp pays approach, opposed contact and lift; carry pays grasp,
+lift and placement; release pays success, not continued gripping. Logs report
+all weighted terms, not only the subset selected for the current instruction.
 
 **The stages must share one episode.** `lift` and `place` are gated on the gripper
 holding the cube, and that grasp happens in the *previous* stage of the same
@@ -341,36 +339,36 @@ its episodes on `ee_workspace_collision` within a few steps, which makes the mea
 episode length look alarmingly short; that is the arm being thrown at the floor,
 not a bug.
 
-`progress.csv` also carries two raw columns, `diagnostic/pinch_distance` (the
-pinch point's distance to the cube, in metres) and `diagnostic/skew` (the jaw
-closing direction against the cube's face normal, in radians). They are there
-because the reach kernels are on a curriculum: when the kernel tightens the same
-distance buys a smaller reward, so `reward/reach` alone cannot tell a policy
-that got worse from a scale that got stricter. Only the raw columns can be
-compared across stages.
+`progress.csv` separates the training phase (`training_stage`) from the actual
+instruction (`stage`). The raw diagnostics include visibility, pointing miss,
+pinch distance, jaw skew, camera cosine and time fraction per instruction.
+Windows end every 100 steps, on phase changes and at the end of the run.
 
 ## 8. Curriculum
 
-| Stage | Content |
+| Training phase | Completion criterion in a rollout |
 | --- | --- |
-| S1 | Cube at a fixed pose; learn to approach and pinch |
-| S2 | Cube position randomised in the workspace |
-| S3 | Cube orientation randomised |
-| S4 | Carry and release into the box |
-| S5 | Increase `joint_vel_hinge`, widen domain randomization |
+| reach | Visible target and pointing score > 0.8 |
+| grasp | Hold the target and lift it more than 15 mm |
+| carry | Hold the target over the bin with placement score > 0.5 |
+| release | Release the target inside the bin (§1) |
 
-Stage boundaries are set against capabilities the policy has already learned. If a metric drops exactly at a boundary, the pacing is wrong: lengthen the stage or defer the change.
+The training frontier starts at reach. Each phase requires at least
+`floor(steps / number of requested phases)` steps (minimum one) and a hit for
+each requested colour in that phase. Reaching a time limit alone never advances
+the task. The total step budget stays fixed. A new episode always starts at reach;
+earlier instructions advance on their own thresholds without resetting physics.
 
-The first version implements two schedules. The `joint_vel_hinge` weight schedule (0.01 → 0.1 → 1.0, switching at 25 000 and 50 000 environment steps) is keyed on the environment step count, not on the episode count: an untrained policy's episodes end early on `ee_workspace_collision`, so the episode count races ahead for reasons that have nothing to do with learning, and the schedule would arrive at random. The **reach** kernels have their own schedule, keyed on the *progress ratio* of the run (0.10 m / 1.0 rad → 0.07 m / 0.7 rad at the half → 0.05 m / 0.45 rad at 80 %), because the position and the closing-angle kernels have to be tight enough for a real grip but loose enough that the policy gets a gradient before it can reach the cube at all. Measured: with the tight kernels from the first step the reach reward sat at 1e-3 for 2 000 steps; with the wide ones it is 0.12 after 200 steps. The tightening also has to be gentle — a step that shrinks the kernel faster than the policy improves cuts the signal it is currently learning from: tightening from 10 cm to 5 cm at a quarter of the run dropped the reward from 0.07 to 1e-4, because the policy was still 13 cm away at that point.
-
-The cube pose is randomised from the first step (±30 mm in x and y, ±0.1 rad yaw) instead of being staged, so S1–S5 are not separate stages yet.
+The joint velocity penalty increases at 25k and 50k environment steps.
+The grasp approach kernels tighten at 50% and 80% of the run, from
+0.10 m / 1.0 rad to 0.07 m / 0.7 rad and then 0.05 m / 0.45 rad.
 
 ## 9. Domain randomization
 
 | Object | Parameter | Range | Notes |
 | --- | --- | --- | --- |
 | Cube | Position, orientation | x 130–220 mm, y −160–−30 mm, ±0.1 rad yaw | Implemented, every scene drawn (`CUBE_POSITION_RANGE`, `CUBE_YAW_RANGE`). The yaw is small because the grip only holds within ~25° of a face normal (§3.3) |
-| Cube | Colour | The whole hue circle | Implemented, every scene drawn (`CUBE_HUE_RANGE`) |
+| Cube | Colour | Red, green, blue and yellow | Fixed RGB in the MJCF; target sampled per scene unless specified |
 | Trash can | Position | x 150–230 mm, y 50–150 mm | Implemented, every scene drawn (`TRASH_POSITION_RANGE`) |
 | Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size_offset` |
 | Trash can | Size, colour | ±5 mm, ±10° hue | Implemented, `RandomizationConfig.trash_size` / `trash_hue` |
@@ -397,7 +395,7 @@ scene is drawn when the environment is created, and a training run draws another
 one at each episode boundary.
 
 A step never resets either. When an episode ends the environment stays where it
-ended, and the caller — the runner, `play`, the viewer — calls `reset()` to
+ended, and the caller — the runner and the viewer — calls `reset()` to
 start the next one.
 
 The environment is a Gymnasium env: `reset()` returns `(obs, info)` and
@@ -410,9 +408,9 @@ commanding anything, so the arm holds its pose: that is what the viewer steps
 through, since it has no policy to draw an action from.
 
 The randomization is always on: `RandomizationConfig` holds the ranges and the
-environment applies them to every scene it draws — the cube's size and hue, the
+environment applies them to every scene it draws — the shared cube size and target selection, the
 bin's size and hue, the ground's style, the robot's colour, the cube's pose and
-the fingertip friction. The curriculum of §8 widens the randomization at S5.
+the fingertip friction. The four cube centres start at least two edge lengths apart.
 
 ### 9.1 The surfaces are photographs
 
@@ -444,7 +442,7 @@ four walls reach the same height, so the cube goes in from above.
 
 Report actual rollout behaviour, not "it works".
 
-**Runs are reproducible.** `train --seed` pins the scene draws, the policy's
+**Runs are reproducible.** `python -m walkbaby.train --seed` pins the scene draws, the policy's
 initial weights and SAC's sampling. Without it two runs differ in their initial
 weights alone, and the reach distance moves by 40 mm between them — so a change
 cannot be told apart from luck. Two configurations can only be compared when

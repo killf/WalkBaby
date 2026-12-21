@@ -22,6 +22,12 @@
            framelength="0.75" framewidth="0.025" camera="0.2"/>
   </visual>
 
+  <default>
+    <default class="task_cube">
+      <geom type="box" size="0.01 0.01 0.01" mass="0.01" condim="6" friction="1 0.005 0.0001"/>
+    </default>
+  </default>
+
   <asset>
     <!-- 机械臂的网格和材质。它们在这里而不在被引入的文件里，因为场景按相对路径加载时，
          MuJoCo 找被引入文件的资产会找错地方。 -->
@@ -103,13 +109,22 @@
     <!-- 整个场景站着的地面。照片本身带颜色，所以 geom 不再染色。 -->
     <geom name="ground_floor" type="plane" size="8 8 1" material="ground_concrete" rgba="1 1 1 1"/>
 
-    <!-- 策略要捡起来的立方体。它的颜色和位置每次抽场景时重抽。
-         下面的尺寸、质量和颜色只是占位：运行时 scene.draw_scene 会把它们写掉
-         （默认 20 mm，是这只夹爪唯一夹得稳的尺寸）。 -->
-    <body name="cube" pos="0.17 -0.07 0.010">
-      <freejoint name="cube_joint"/>
-      <geom name="cube_geom" type="box" size="0.01 0.01 0.01" mass="0.01"
-            condim="6" friction="1 0.005 0.0001" rgba="0.85 0.15 0.12 1"/>
+    <!-- 同形同重，指令决定目标；每次抽场景重新分配位置。 -->
+    <body name="cube_red" pos="0.15 -0.07 0.010">
+      <freejoint name="cube_red_joint"/>
+      <geom name="cube_red_geom" class="task_cube" rgba="0.95 0.07 0.06 1"/>
+    </body>
+    <body name="cube_green" pos="0.2 -0.07 0.010">
+      <freejoint name="cube_green_joint"/>
+      <geom name="cube_green_geom" class="task_cube" rgba="0.06 0.85 0.14 1"/>
+    </body>
+    <body name="cube_blue" pos="0.15 -0.13 0.010">
+      <freejoint name="cube_blue_joint"/>
+      <geom name="cube_blue_geom" class="task_cube" rgba="0.06 0.18 0.95 1"/>
+    </body>
+    <body name="cube_yellow" pos="0.2 -0.13 0.010">
+      <freejoint name="cube_yellow_joint"/>
+      <geom name="cube_yellow_geom" class="task_cube" rgba="0.98 0.87 0.04 1"/>
     </body>
 
     <!-- 立方体要投进去的垃圾桶。它站得笔直，正面朝着机械臂，场景里只有这一个垃圾桶。

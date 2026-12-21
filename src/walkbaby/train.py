@@ -24,6 +24,7 @@ from lerobot.rl.buffer import ReplayBuffer
 from transformers import CLIPTextModel
 from transformers import CLIPTokenizer
 
+from walkbaby.scene import COLORS
 from walkbaby.tasks import pick_cube
 
 CLIP_MODEL = "openai/clip-vit-base-patch32"
@@ -49,23 +50,23 @@ class WalkBabyEnvConfig(EnvConfig):
 
 SUBTASKS: dict[str, dict] = {
     "reach": {
-        "prompt": "move the gripper to the cube",
-        "reward": ("reach",),
+        "prompt": "find the {color} cube with the wrist camera and point the gripper at it",
+        "reward": ("search", "reach"),
         "done": ("reach", 0.8),
     },
     "grasp": {
-        "prompt": "close the gripper around the cube and lift it",
-        "reward": ("reach", "grasp", "lift"),
+        "prompt": "approach the {color} cube, grasp it and lift it",
+        "reward": ("approach", "grasp", "lift"),
         "done": ("lift", 0.5),
     },
     "carry": {
-        "prompt": "carry the cube over to the trash can",
-        "reward": ("reach", "grasp", "lift", "place"),
+        "prompt": "carry the {color} cube over to the trash can",
+        "reward": ("grasp", "lift", "place"),
         "done": ("place", 0.5),
     },
     "release": {
-        "prompt": "drop the cube into the trash can",
-        "reward": ("reach", "grasp", "lift", "place", "success"),
+        "prompt": "drop the {color} cube into the trash can",
+        "reward": ("success",),
         "done": ("success", 0.5),
     },
 }
@@ -73,13 +74,13 @@ SUBTASKS: dict[str, dict] = {
 
 @torch.no_grad()
 def encode_tasks(device: str) -> dict[str, np.ndarray]:
-    """训练前一次性编码四条指令，回放直接读检查点里的向量。"""
+    """训练前一次性编码每个阶段的所有颜色指令。"""
     tokenizer = CLIPTokenizer.from_pretrained(CLIP_MODEL)
     model = CLIPTextModel.from_pretrained(CLIP_MODEL).to(device).eval()
-    prompts = [spec["prompt"] for spec in SUBTASKS.values()]
-    tokens = tokenizer(prompts, padding=True, return_tensors="pt").to(device)
+    prompts = {f"{name}_{color}": spec["prompt"].format(color=color) for name, spec in SUBTASKS.items() for color in COLORS}
+    tokens = tokenizer(list(prompts.values()), padding=True, return_tensors="pt").to(device)
     vectors = model(**tokens).pooler_output.float().cpu().numpy()
-    return dict(zip(SUBTASKS, vectors, strict=True))
+    return dict(zip(prompts, vectors, strict=True))
 
 
 PROCESSOR = VanillaObservationProcessorStep()
@@ -88,7 +89,7 @@ PROCESSOR = VanillaObservationProcessorStep()
 def make_scene(**kwargs) -> gym.Env:
     """场景，靠它的 gym id 建出来。
 
-    域随机化一直开着：位置、偏航、色相、尺寸、地面样式，每个场景都重抽。
+    域随机化一直开着：位置、偏航、目标颜色、尺寸、地面样式，每个场景都重抽。
     """
     config = WalkBabyEnvConfig()
     return gym.make(config.gym_id, disable_env_checker=config.disable_env_checker, **config.gym_kwargs, **kwargs)
@@ -148,18 +149,6 @@ def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str
     return GaussianActorPolicy(config)
 
 
-@torch.no_grad()
-def act(policy: GaussianActorPolicy, state: dict[str, torch.Tensor], *, deterministic: bool = False) -> np.ndarray:
-    if deterministic:
-        # LeRobot 的 select_action 即使在 eval 下也采样。直接走均值分支，不消耗随机数。
-        actor = policy.actor
-        features = actor.encoder(state)
-        action = torch.tanh(actor.mean_layer(actor.network(features)))
-    else:
-        action = policy.select_action(state)
-    return action[0].cpu().numpy()
-
-
 def with_privileged(state: dict[str, torch.Tensor], env: pick_cube.PickCubeEnv, device: str) -> dict[str, torch.Tensor]:
     """把立方体的位置接到状态字典上。
 
@@ -170,23 +159,49 @@ def with_privileged(state: dict[str, torch.Tensor], env: pick_cube.PickCubeEnv, 
 
 
 class Stage:
-    """训练和回放共用同一条阶段路径，只有达标才切换指令。"""
+    """只有达标才切换指令。"""
 
     def __init__(self) -> None:
         self._remaining = iter(SUBTASKS)
         self.name = next(self._remaining)
 
-    def advance(self, rewards: dict[str, float]) -> bool:
+    def reached(self, rewards: dict[str, float]) -> bool:
         term, threshold = SUBTASKS[self.name]["done"]
-        reached = rewards[term] > threshold * pick_cube.REWARD_WEIGHTS[term]
-        if reached:
-            self.name = next(self._remaining, self.name)
-        return reached
+        return rewards[term] > threshold * pick_cube.REWARD_WEIGHTS[term]
+
+    def advance(self) -> None:
+        self.name = next(self._remaining, self.name)
 
 
-def write_log(file: TextIO, step: int, stage: str, rewards: dict[str, float], ends: Counter, diagnostics: dict[str, float]) -> None:
+class Curriculum:
+    """按顺序训练，预算是最短练习时间，不是跳过未学会动作的理由。"""
+
+    def __init__(self, steps: int, through: str, target_color: str | None):
+        self.phase = Stage()
+        self.through = through
+        self.colors = {target_color} if target_color else set(COLORS)
+        self.completed: set[str] = set()
+        self.phase_steps = max(1, steps // (list(SUBTASKS).index(through) + 1))
+        self.elapsed = 0
+
+    def update(self, stage: Stage, color: str, rewards: dict[str, float], terminated: bool) -> None:
+        self.elapsed += 1
+        if terminated or not stage.reached(rewards):
+            return
+        if stage.name == self.phase.name:
+            self.completed.add(color)
+            if self.phase.name == self.through or self.elapsed < self.phase_steps or self.completed != self.colors:
+                return
+            self.phase.advance()
+            self.completed.clear()
+            self.elapsed = 0
+        # 先前学过的子任务仍须在本回合做完；始终保留手里夹住的立方体。
+        stage.advance()
+
+
+def write_log(file: TextIO, step: int, stage: str, phase: str, rewards: dict[str, float], ends: Counter, diagnostics: dict[str, float]) -> None:
     """把这一段的平均奖励项和回合结束原因写进 CSV。"""
-    row = {"step": step, "stage": stage} | {f"reward/{k}": v for k, v in rewards.items()}
+    row = {"step": step, "stage": stage, "training_stage": phase} | {f"reward/{k}": v for k, v in rewards.items()}
     row |= {f"terminated/{k}": v for k, v in ends.items()}
     row |= {f"diagnostic/{k}": v for k, v in diagnostics.items()}
     writer = csv.DictWriter(file, fieldnames=list(row))
@@ -196,7 +211,7 @@ def write_log(file: TextIO, step: int, stage: str, rewards: dict[str, float], en
     file.flush()
 
 
-def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
+def train(steps: int, device: str, out: Path, seed: int, *, target_color: str | None = None, through: str = "release") -> GaussianActorPolicy:
     """训一个策略，让它按子任务的顺序走完一整个回合。
 
     ``seed`` 固定这次运行的场景抽取、初始权重和采样。少了它，两次运行连初始权重都不一样，
@@ -209,16 +224,17 @@ def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
     embeddings = encode_tasks(device)
     torch.manual_seed(seed)
     out.mkdir(parents=True, exist_ok=True)
-    with make_scene(seed=seed, render=True) as env, (out / "progress.csv").open("w", newline="") as log:
-        policy = _train(env, steps, device, embeddings, log)
+    config = pick_cube.PickCubeConfig(target_color=target_color)
+    with make_scene(seed=seed, config=config, render=True) as env, (out / "progress.csv").open("w", newline="") as log:
+        policy = _train(env, steps, device, embeddings, log, Curriculum(steps, through, target_color))
     policy.save_pretrained(out)
     np.savez(out / "instructions.npz", **embeddings)
     return policy
 
 
-def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarray], log: TextIO) -> GaussianActorPolicy:
+def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarray], log: TextIO, curriculum: Curriculum) -> GaussianActorPolicy:
     def observe(obs):
-        state = to_tensors(obs, embeddings[stage.name], device)
+        state = to_tensors(obs, embeddings[f"{stage.name}_{env.unwrapped.target_color}"], device)
         return with_privileged(state, env.unwrapped, device) if PRIVILEGED_CRITIC else state
 
     stage = Stage()
@@ -243,11 +259,13 @@ def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarr
     logged = 0
     for step in range(steps):
         env.unwrapped.set_iteration(step, steps)
+        window_stage = stage.name
         spec = SUBTASKS[stage.name]
-        action = act(policy, state)
+        action = policy.select_action(state)[0].cpu().numpy()
         next_obs, _, terminated, truncated, info = env.step(action)
         rewards = info["rewards"]
-        stage.advance(rewards)
+        phase = curriculum.phase.name
+        curriculum.update(stage, env.unwrapped.target_color, rewards, terminated)
         next_state = observe(next_obs)
         buffer.add(
             state=state,
@@ -262,11 +280,12 @@ def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarr
         state = next_state
         for name, value in rewards.items():
             window[name] += value
+        for name in SUBTASKS:
+            diagnostics[f"active_{name}"] += float(window_stage == name)
         for name, value in info["diagnostics"].items():
             diagnostics[name] += value
         if buffer.size >= BATCH_SIZE:
             algorithm.update(iter([buffer.sample(BATCH_SIZE)]))
-        window_stage = stage.name
         if terminated or truncated:
             # 训练时每到一个回合边界就重抽一个场景，阶段从头开始。
             ends.update(name for name, hit in info["causes"].items() if hit)
@@ -275,11 +294,12 @@ def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarr
                 env.unwrapped.randomize_scene()
                 obs, _ = env.reset()
                 state = observe(obs)
-        if (step + 1) % 100 == 0 or step + 1 == steps:
+        if (step + 1) % 100 == 0 or step + 1 == steps or phase != curriculum.phase.name:
             write_log(
                 log,
                 step + 1,
                 window_stage,
+                phase,
                 {name: value / (step + 1 - logged) for name, value in window.items()},
                 ends,
                 {name: value / (step + 1 - logged) for name, value in diagnostics.items()},
@@ -292,48 +312,16 @@ def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarr
     return policy
 
 
-def run(out: Path, device: str, episodes: int, seed: int = 0, *, stochastic: bool = False) -> Counter:
-    """逐场评估，只有奖励达标才切换指令；整个回合共用训练时的步数上限。"""
-    torch.manual_seed(seed)
-    with np.load(out / "instructions.npz") as saved:
-        embeddings = dict(saved)
-    policy = GaussianActorPolicy.from_pretrained(out).to(device).eval()
-    counts: Counter = Counter()
-    for episode in range(episodes):
-        with make_scene(seed=seed + episode, render=True, play=True) as env:
-            obs, _ = env.reset()
-            stage = Stage()
-            while True:
-                name = stage.name
-                state = to_tensors(obs, embeddings[name], device)
-                action = act(policy, state, deterministic=not stochastic)
-                obs, _, terminated, truncated, info = env.step(action)
-                if stage.advance(info["rewards"]):
-                    counts[name] += 1
-                if terminated or truncated:
-                    break
-    return counts
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["train", "play"])
     parser.add_argument("--steps", type=int, default=100_000)
     parser.add_argument("--out", type=Path, default=Path("logs/rl"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--episodes", type=int, default=10, help="回放回合数")
-    parser.add_argument("--stochastic", action="store_true", help="回放时从策略采样，默认用确定性动作")
+    parser.add_argument("--target-color", choices=COLORS, help="指定目标颜色，默认每回合随机选择")
+    parser.add_argument("--through", choices=SUBTASKS, default="release", help="训练到哪个子任务为止")
     args = parser.parse_args()
-    if args.mode == "play":
-        if args.episodes < 1:
-            parser.error("--episodes 必须大于 0")
-        counts = run(out=args.out, device=args.device, episodes=args.episodes, seed=args.seed, stochastic=args.stochastic)
-        for name in SUBTASKS:
-            print(f"{name}: {counts[name]}/{args.episodes}")
-        return
-
-    train(steps=args.steps, device=args.device, out=args.out, seed=args.seed)
+    train(**vars(args))
 
 
 if __name__ == "__main__":

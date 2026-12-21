@@ -1,6 +1,6 @@
 """把立方体从地面捡起来，放进旁边的垃圾桶。
 
-场景里有一个立方体和一个垃圾桶。立方体的颜色和位置随场景一起抽取，所以只看状态的
+场景里有四种颜色的立方体和一个垃圾桶。指令指定颜色，位置随场景抽取，所以只看状态的
 策略做不出这个任务：腕部相机是承重的。actor 看到图像和机械臂自身的状态，只有 critic
 被告知立方体在哪里。
 
@@ -37,14 +37,7 @@ DECIMATION = 8  # (1/240) 秒 x 8 = 1/30 秒一个策略步：正好 30 Hz。
 
 EPISODE_LENGTH_S = 10.0
 
-REACH_CURRICULUM: tuple[tuple[float, float, float], ...] = ((0.00, 0.10, 1.00), (0.50, 0.07, 0.70), (0.80, 0.05, 0.45))
-"""``(训练进度比例, 距离尺度, 角度尺度)``。
-
-够取有两个核：距离上的核，和钳口方向与棱面法线夹角上的核。两个都要收紧到真正夹得住
-的精度，但一开始就那么紧，策略在离立方体十几厘米的地方就一分也拿不到。所以先宽后紧，
-而且收紧要慢：实测在 3000 步（25%）从 10 cm 一下收到 5 cm，策略当时还在 13 cm 外，
-reach 立刻从 0.07 掉到 0.0001，等于把刚学会的东西罚没了。
-"""
+APPROACH_CURRICULUM: tuple[tuple[float, float, float], ...] = ((0.00, 0.10, 1.00), (0.50, 0.07, 0.70), (0.80, 0.05, 0.45))
 
 LIFT_HEIGHT = 0.03  # 立方体抬离地面多少就算抬满了，单位米。
 
@@ -69,7 +62,6 @@ FLOOR_HEIGHT = -0.05  # 立方体掉到地面以下多少就算掉落。
 JOINT_POS_NOISE = 0.01
 JOINT_VEL_NOISE = 1.5  # actor 本体感受上的均匀观测噪声，单位分别是弧度和弧度/秒。
 
-CUBE_HUE_RANGE = (0.0, 360.0)  # 立方体的色相取自整个圆周，策略没法只靠一种颜色。
 
 CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))  # 抽取立方体中心的方框，单位米，世界系。
 
@@ -81,7 +73,9 @@ JOINT_VEL_CURRICULUM: tuple[tuple[int, float], ...] = ((0, 0.01), (25_000, 0.1),
 """``(环境步数, 权重)`` 阶段表：平滑惩罚在技能学会之后才逐步加大。"""
 
 REWARD_WEIGHTS: dict[str, float] = {
+    "search": 0.25,
     "reach": 1.0,
+    "approach": 1.0,
     "grasp": 0.5,
     "lift": 1.0,
     "place": 1.0,
@@ -92,7 +86,7 @@ REWARD_WEIGHTS: dict[str, float] = {
 }
 """每个权重都是正的，惩罚项本身返回 <= 0。"""
 
-REWARD_TERMS = ("reach", "grasp", "lift", "place", "success")  # 子任务可以计分的正奖励项。
+REWARD_TERMS = ("search", "reach", "approach", "grasp", "lift", "place", "success")  # 子任务可以计分的正奖励项。
 
 PENALTY_TERMS = ("action_rate", "joint_pos_limits", "joint_vel_hinge")  # 惩罚项：目标里永远带着，项本身返回 <= 0。
 
@@ -123,7 +117,6 @@ class RandomizationConfig:
 
     cube_position: tuple[tuple[float, float], tuple[float, float]] = CUBE_POSITION_RANGE
     cube_yaw: tuple[float, float] = CUBE_YAW_RANGE
-    cube_hue: tuple[float, float] = CUBE_HUE_RANGE
     trash_position: tuple[tuple[float, float], tuple[float, float]] = TRASH_POSITION_RANGE
     cube_size_offset: tuple[float, float] = (-0.0001, 0.0001)
     trash_size: tuple[float, float] = (0.085, 0.095)
@@ -140,11 +133,12 @@ class PickCubeConfig:
     trash: TrashSpec = field(default_factory=TrashSpec)
     robot_color: RGBA | None = (0.8, 0.8, 0.8, 1.0)
     image_size: tuple[int, int] = (128, 96)  # 腕部相机的画面：高 128 像素，宽 96 像素。
+    target_color: str | None = None
     randomization: RandomizationConfig = field(default_factory=RandomizationConfig)
 
 
 class PickCubeEnv(gym.Env):
-    """一个拾取立方体的环境：一条机械臂、一个立方体、一个垃圾桶。
+    """一个拾取立方体的环境：一条机械臂、四个不同颜色的立方体、一个垃圾桶。
 
     它掌管模型、物理、相机和回合记账，也掌管这个任务自己的奖励、终止条件和随机化。
     ``info`` 里带着加权后的奖励项和结束条件，训练器据此打日志，并为某一个子任务计分。
@@ -152,9 +146,10 @@ class PickCubeEnv(gym.Env):
 
     metadata = {"render_fps": 30, "render_modes": []}
 
-    def __init__(self, config: PickCubeConfig | None = None, *, seed: int = 0, render: bool = True, play: bool = False):
+    def __init__(self, config: PickCubeConfig | None = None, *, seed: int = 0, render: bool = True):
         self.config = config if config is not None else PickCubeConfig()
-        self.play = play
+        if self.config.target_color is not None and self.config.target_color not in scene.COLORS:
+            raise ValueError(f"未知目标颜色：{self.config.target_color}")
         self.rng = np.random.default_rng(seed)
 
         self.model = scene.build_model()
@@ -171,20 +166,18 @@ class PickCubeEnv(gym.Env):
         self._limits = self.model.jnt_range[arm["joints"]]
         self._home = np.array([so101.HOME_JOINT_POS[joint] for joint in so101.ALL_JOINTS])
 
-        cube_joint = self._id(mujoco.mjtObj.mjOBJ_JOINT, scene.CUBE_JOINT)
-        self._cube_qpos = int(self.model.jnt_qposadr[cube_joint])
-        self._target_body = self._id(mujoco.mjtObj.mjOBJ_BODY, scene.CUBE_BODY)
+        self._camera = self.model.cam(so101.WRIST_CAMERA).id
+        self._visible_groups = mujoco.MjvOption().geomgroup.copy()
+        self._visible_groups[scene.RENDER_GROUP_HIDDEN] = 0
         self._trash_body = self._id(mujoco.mjtObj.mjOBJ_BODY, scene.TRASH_BODY)
         self._fixed_jaw = self._id(mujoco.mjtObj.mjOBJ_BODY, so101.FIXED_JAW_BODY)
         self._moving_jaw = self._id(mujoco.mjtObj.mjOBJ_BODY, so101.MOVING_JAW_BODY)
-        self._trash_qpos = scene.trash_qpos(self.model)
         self._grasp_site = self._id(mujoco.mjtObj.mjOBJ_SITE, so101.PINCH_SITE)
         self._collision_sensors = self._sensor_names(scene.COLLISION_SENSOR_PREFIX)
         self._fingertips = self._fingertip_geoms()
 
         self.joint_vel_weight = JOINT_VEL_CURRICULUM[0][1]
-        # 回放时用课程表最后的尺度：策略是按那个精度训出来的。
-        self.reach_std, self.align_std = REACH_CURRICULUM[-1][1:] if self.play else REACH_CURRICULUM[0][1:]
+        self.approach_std, self.align_std = APPROACH_CURRICULUM[0][1:]
 
         height, width = self.config.image_size
         spaces: dict[str, gym.Space] = {"agent_pos": gym.spaces.Box(-np.inf, np.inf, (self.state_dim,), np.float32)}
@@ -289,13 +282,22 @@ class PickCubeEnv(gym.Env):
         randomization = base.randomization
         self._randomize_fingertip_friction()
 
-        self._cube: CubeSpec = replace(
-            base.cube,
-            position=tuple(self._uniform(span) for span in randomization.cube_position),
-            size=base.cube.size + self._uniform(randomization.cube_size_offset),
-            color=scene.shift_hue(base.cube.color, self._uniform(randomization.cube_hue)),
-        )
-        self._cube_yaw: float = self._uniform(randomization.cube_yaw)
+        # 固定种子时只改变指令不改变画面；每种颜色都有同样的位置分布。
+        sampled = str(self.rng.choice(scene.COLORS))
+        self.target_color = base.target_color or sampled
+        self._target_body = self.model.body(f"cube_{self.target_color}").id
+        self._cube_qpos = int(self.model.joint(f"cube_{self.target_color}_joint").qposadr[0])
+        self._cube = replace(base.cube, size=base.cube.size + self._uniform(randomization.cube_size_offset))
+        low, high = np.array(randomization.cube_position).T
+        pairs = np.triu_indices(len(scene.COLORS), k=1)
+        for _ in range(1000):
+            positions = self.rng.uniform(low, high, (len(scene.COLORS), 2))
+            if np.linalg.norm(positions[pairs[0]] - positions[pairs[1]], axis=1).min() >= 2 * self._cube.size:
+                break
+        else:
+            raise ValueError("立方体区域不足，无法无重叠地摆放四个立方体")
+        for name, xy in zip(scene.COLORS, positions, strict=True):
+            scene.draw_cube(self.model, name, self._cube, xy, self._uniform(randomization.cube_yaw))
 
         self._trash: TrashSpec = replace(
             base.trash,
@@ -306,7 +308,7 @@ class PickCubeEnv(gym.Env):
 
         style = str(self.rng.choice(randomization.ground_style))
         robot_color = scene.shift_hue(base.robot_color, self._uniform(randomization.robot_hue)) if base.robot_color else None
-        scene.draw_scene(self.model, self._cube, self._trash, style, robot_color)
+        scene.draw_scene(self.model, self._trash, style, robot_color)
 
     def _uniform(self, span: tuple[float, float]) -> float:
         return float(self.rng.uniform(*span))
@@ -386,36 +388,27 @@ class PickCubeEnv(gym.Env):
         return self._observe(), float(sum(rewards.values())), terminated, truncated, info
 
     def set_iteration(self, iteration: int, total: int = 100_000) -> None:
-        """告诉任务训练走到第几个环境步了，课程表据此改惩罚的权重和够取的尺度。
+        """告诉任务训练走到第几个环境步了，课程表据此改惩罚的权重和接近的尺度。
 
-        ``total`` 是这次运行的总步数：够取的尺度按进度比例收紧，跑多长都走得完。
+        ``total`` 是这次运行的总步数：接近的尺度按进度比例收紧，跑多长都走得完。
         """
-        if self.play:
-            return
         weight = JOINT_VEL_CURRICULUM[0][1]
         for step, candidate in JOINT_VEL_CURRICULUM:
             if iteration >= step:
                 weight = candidate
         self.joint_vel_weight = weight
         progress = iteration / max(total, 1)
-        self.reach_std, self.align_std = REACH_CURRICULUM[0][1:]
-        for fraction, distance, angle in REACH_CURRICULUM:
+        self.approach_std, self.align_std = APPROACH_CURRICULUM[0][1:]
+        for fraction, distance, angle in APPROACH_CURRICULUM:
             if progress >= fraction:
-                self.reach_std, self.align_std = distance, angle
+                self.approach_std, self.align_std = distance, angle
 
     def _reset_episode(self) -> None:
         """把机械臂放回 HOME 姿态，把立方体放回它出发的地方。"""
-        qpos = self.data.qpos
-        qpos[self._joint_qpos] = self._home
-        spec = self._cube
-        yaw = self._cube_yaw
-        qpos[self._cube_qpos : self._cube_qpos + 3] = (spec.position[0], spec.position[1], spec.size / 2.0)
-        qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0)]
-        self.data.qvel[:] = 0.0
-        # 垃圾桶也是自由刚体：位姿和速度都要复位，否则它会带着上一回合的漂移。
-        self.data.qpos[self._trash_qpos : self._trash_qpos + 7] = self.model.qpos0[self._trash_qpos : self._trash_qpos + 7]
+        # qpos0 包含本场景所有立方体和桶的位姿，重置也清掉自由刚体的速度。
+        mujoco.mj_resetData(self.model, self.data)
+        self.data.qpos[self._joint_qpos] = self._home
         self.data.ctrl[self._actuators] = self._home
-        self.data.time = 0.0
         mujoco.mj_forward(self.model, self.data)
         self._action[:] = 0.0
         self._previous_action[:] = 0.0
@@ -440,50 +433,84 @@ class PickCubeEnv(gym.Env):
         cube = self.data.xpos[self._target_body]
         # 抓着：两片钳口对着夹住立方体。
         grasp = float(self._pinched())
-        reach_error = diagnostics["pinch_distance"] ** 2
+        approach_error = diagnostics["pinch_distance"] ** 2
         # 钳口方向和立方体棱面法线的夹角。
         skew = diagnostics["skew"]
         # 立方体抬离地面多少。躺在地上的高度是 0，抬起来才开始算。
         height = max(0.0, cube[2] - self._cube.size / 2.0)
         # 目标点：桶沿上方、垃圾桶正上方，立方体得被举到这个高度才能被放进去。
-        goal = self.data.xpos[self._trash_body] + self._trash_rotation[:, 2] * (scene.trash_top(self.model) + self._cube.size / 2.0)
-        place_error = float(np.sum(np.square(cube - goal)))
+        local = self._trash_rotation.T @ (cube - self.data.xpos[self._trash_body])
+        clearance = local[2] - scene.trash_top(self.model) - self._cube.size / 2
+        place_error = local[:2] @ local[:2] + clearance**2
+        # 远处有连续引导，只有夹住目标、越过桶沿且对准净开口才超过 carry 阈值。
+        over_opening = clearance >= 0 and max(abs(local[:2])) < (scene.trash_width(self.model) - self._cube.size) / 2
         position = self.data.qpos[self._joint_qpos]
         velocity = self.data.qvel[self._joint_dof]
         terms = {
-            # 夹持点到立方体距离上的高斯核，乘上钳口方向与棱面法线夹角上的高斯核：
-            # 够取是两件事，少了哪一件都抓不住。两个核的尺度跟着课程表收紧。
-            "reach": float(np.exp(-reach_error / self.reach_std**2) * np.exp(-(skew**2) / self.align_std**2)),
+            # 视野外也有转向信号，但找不到目标或只对准干扰物时不能过关。
+            "search": (1 + diagnostics["camera_cos"]) / 4 + diagnostics["target_visible"] / 2,
+            "reach": float(diagnostics["target_visible"] * np.exp(-((diagnostics["aim_error"] / self._cube.size) ** 2))),
+            # 贴近并对齐钳口是抓取阶段的目标，不是搜索阶段的完成条件。
+            "approach": float(np.exp(-approach_error / self.approach_std**2 - (skew / self.align_std) ** 2)),
             # 两片钳口同时夹住立方体时是 1.0。
             "grasp": grasp,
             # 立方体抬离地面的高度，以抓到为前提。躺在地上是 0 分，推着走一分钱不给。
             "lift": float(min(1.0, height / LIFT_HEIGHT) * grasp),
             # 立方体到目标点的距离，以抓到为前提。
-            "place": float(np.exp(-place_error / PLACE_STD**2) * grasp),
+            "place": float(np.exp(-place_error / PLACE_STD**2) * grasp * (1.0 if over_opening else 0.5)),
             # 立方体确实掉进垃圾桶时是 1.0。
             "success": float(not grasp and self._inside_trash()),
             # 相邻两步之间动作变化的平方和。
             "action_rate": -float(np.sum(np.square(self._action - self._previous_action))),
             # 关节超出行程的范围，按关节求和。
-            "joint_pos_limits": -float(
-                np.sum(np.maximum(self._limits[:, 0] - position, 0.0) + np.maximum(position - self._limits[:, 1], 0.0))
-            ),
+            "joint_pos_limits": -float(np.sum(np.maximum(self._limits[:, 0] - position, 0.0) + np.maximum(position - self._limits[:, 1], 0.0))),
             # 关节超出速度阈值的部分，按关节求和。
             "joint_vel_hinge": -float(np.sum(np.maximum(np.abs(velocity) - JOINT_VEL_LIMIT, 0.0))),
         }
         weights = {**REWARD_WEIGHTS, "joint_vel_hinge": self.joint_vel_weight}
         return {name: value * weights[name] for name, value in terms.items()}
 
-    def _diagnostics(self) -> dict[str, float]:
-        """原始物理量，单位是米和弧度。
+    def _target_visible(self, ray: np.ndarray) -> bool:
+        """目标中心必须在腕相机视锥内，且视线首先撞到目标，而不是手指或干扰物。"""
+        camera = self._camera
+        x, y, z = self.data.cam_xmat[camera].reshape(3, 3).T @ ray
+        height, width = self.config.image_size
+        half = -z * np.tan(np.deg2rad(self.model.cam_fovy[camera]) / 2)
+        if abs(y) >= half or abs(x) >= half * width / height:
+            return False
+        geom = np.empty(1, dtype=np.int32)
+        # 镜头本身包围光心，不参与遮挡；碰撞代理也不出现在 RGB 中。
+        mujoco.mj_ray(
+            self.model,
+            self.data,
+            self.data.cam_xpos[camera],
+            ray / np.linalg.norm(ray),
+            self._visible_groups,
+            True,
+            self.model.cam_bodyid[camera],
+            geom,
+        )
+        return bool(geom[0] >= 0 and self.model.geom_bodyid[geom[0]] == self._target_body)
 
-        够取的课程表一收紧，``reward/reach`` 的刻度就跟着变严：同一个距离前后拿到的
-        分数不一样，光看奖励曲线分不清是策略退步了还是刻度变了。只有原始量能跨阶段
-        比。
-        """
+    def _diagnostics(self) -> dict[str, float]:
+        """视线、爪尖指向和钳口闭合方向是三个不同的量，仅用于奖励与日志。"""
         cube = self.data.xpos[self._target_body]
-        distance = float(np.linalg.norm(cube - self.data.site_xpos[self._grasp_site]))
-        return {"pinch_distance": distance, "skew": self._face_skew()}
+        ray = cube - self.data.cam_xpos[self._camera]
+        optical = -self.data.cam_xmat[self._camera].reshape(3, 3)[:, 2]
+        cosine = np.clip(optical @ ray / max(np.linalg.norm(ray), 1e-9), -1, 1)
+        pinch = self.data.site_xpos[self._grasp_site]
+        forward = pinch - self.data.xpos[self._fixed_jaw]
+        forward /= np.linalg.norm(forward)
+        delta = cube - pinch
+        # 到从爪尖向前延伸的射线的距离，不是到无限直线的距离。
+        miss = np.linalg.norm(delta - max(0.0, delta @ forward) * forward)
+        return {
+            "camera_cos": float(cosine),
+            "target_visible": float(self._target_visible(ray)),
+            "aim_error": float(miss),
+            "pinch_distance": float(np.linalg.norm(delta)),
+            "skew": self._face_skew(),
+        }
 
     ##
     # 终止。
@@ -499,9 +526,7 @@ class PickCubeEnv(gym.Env):
         if rotation[2, 2] <= np.sqrt(0.5):  # 桶轴偏离竖直方向至少 45°
             return False
         x, y, z = rotation.T @ (self.data.xpos[self._target_body] - self.data.xpos[self._trash_body])
-        return bool(
-            max(abs(x), abs(y)) < scene.trash_width(self.model) / 2 and scene.trash_bottom(self.model) < z < scene.trash_top(self.model)
-        )
+        return bool(max(abs(x), abs(y)) < scene.trash_width(self.model) / 2 and scene.trash_bottom(self.model) < z < scene.trash_top(self.model))
 
     def _termination_causes(self, *, success: bool) -> dict[str, bool]:
         """此刻哪些结束条件成立。"""
@@ -521,7 +546,6 @@ class PickCubeEnv(gym.Env):
     def _proprioception(self) -> np.ndarray:
         """机械臂自己的状态：位置、速度、上一次的动作、末端位姿。
 
-        训练时加观测噪声，回放（``play``）不加。
 
         末端位姿是夹持点的世界坐标和钳口的朝向。它是本体感觉，不含立方体的任何信息，
         所以相机仍然是找到立方体的唯一渠道。但少了它，策略就只能从关节角反推正运动学
@@ -529,9 +553,8 @@ class PickCubeEnv(gym.Env):
         """
         position = self.data.qpos[self._joint_qpos] - self._home
         velocity = self.data.qvel[self._joint_dof]
-        if not self.play:
-            position = position + self.rng.uniform(-JOINT_POS_NOISE, JOINT_POS_NOISE, position.shape)
-            velocity = velocity + self.rng.uniform(-JOINT_VEL_NOISE, JOINT_VEL_NOISE, velocity.shape)
+        position = position + self.rng.uniform(-JOINT_POS_NOISE, JOINT_POS_NOISE, position.shape)
+        velocity = velocity + self.rng.uniform(-JOINT_VEL_NOISE, JOINT_VEL_NOISE, velocity.shape)
         pose = np.concatenate([self.data.site_xpos[self._grasp_site], self._closing_direction()])
         return np.concatenate([position, velocity, self._action, pose])
 

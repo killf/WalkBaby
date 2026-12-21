@@ -29,7 +29,7 @@ GRASP_POSE = np.array([0.832, 0.064, 0.596, 0.434, -1.527, so101.GRIPPER_MID])
 
 def test_the_scene_and_the_task_run():
     """场景能加载，任务能步进，符号是对的。"""
-    env = pick_cube.PickCubeEnv(seed=0, render=False, play=True)
+    env = pick_cube.PickCubeEnv(seed=0, render=False)
     try:
         # 控制率：1/240 秒 x 8 = 1/30 秒，正好是 LeRobot 驱动的上限。
         assert env.model.opt.timestep * pick_cube.DECIMATION == pytest.approx(1.0 / 30.0)
@@ -56,10 +56,12 @@ def test_the_scene_and_the_task_run():
         assert drift <= pick_cube.MAX_RELATIVE_TARGET + 1e-6, "目标没有被限速"
 
         # actor 看不到立方体，只有 critic 看得到。
+        noise_state = env.rng.bit_generator.state
         before = env._observe()["agent_pos"]
         critic_before = env.critic_state
         env.data.qpos[env._cube_qpos : env._cube_qpos + 3] += 0.05
         mujoco.mj_forward(env.model, env.data)
+        env.rng.bit_generator.state = noise_state  # 只改变立方体位置，复用同一份观测噪声。
         assert np.array_equal(before, env._observe()["agent_pos"])
         assert not np.array_equal(critic_before, env.critic_state)
 
@@ -71,7 +73,7 @@ def test_the_scene_and_the_task_run():
         env.reset()
         mujoco.mj_forward(env.model, env.data)
         assert np.allclose(env._trash_x, env._trash.position, atol=1e-6)
-        env.data.qpos[env._trash_qpos : env._trash_qpos + 3] += 0.05
+        env.data.qpos[scene.trash_qpos(env.model) : scene.trash_qpos(env.model) + 3] += 0.05
         mujoco.mj_forward(env.model, env.data)
         env.reset()
         mujoco.mj_forward(env.model, env.data)
@@ -90,7 +92,7 @@ def test_the_gripper_can_pinch_the_cube():
     * 立方体曾经是 30 mm，夹爪只能卡住它的棱；
     * ``lift`` 曾经把"立方体躺在地上"算成满分。
     """
-    env = pick_cube.PickCubeEnv(seed=0, render=False, play=True)
+    env = pick_cube.PickCubeEnv(seed=0, render=False)
     try:
         # 动作 -1 是夹爪合到底。
         env.reset()
@@ -197,38 +199,21 @@ def test_the_training_stack_runs(tmp_path, monkeypatch):
     with path.open() as file:
         rows = list(csv.DictReader(file))
     assert [row["step"] for row in rows] == ["100", "101"]
+    assert rows[0]["training_stage"] == "reach"
     for row in rows:
         for name in PENALTIES:
             assert float(row[f"reward/{name}"]) <= 0.0
 
     with np.load(tmp_path / "instructions.npz") as saved:
-        reach = saved["reach"]
-    loaded = train.GaussianActorPolicy.from_pretrained(tmp_path).eval()
-    with train.make_scene(seed=5, play=True) as env:
-        obs, _ = env.reset()
-        state = train.to_tensors(obs, reach, "cpu")
-        expected = train.act(policy.eval(), state, deterministic=True)
-        for _ in range(2):
-            np.testing.assert_allclose(train.act(loaded, state, deterministic=True), expected)
-
-    # 零动作整回合都达不到 reach；不能因为经过 100 步就切换到 grasp。
-    seen = []
-
-    def idle(policy, state, *, deterministic):
-        assert deterministic
-        seen.append(state[train.TASK][0])
-        return np.zeros(len(so101.ALL_JOINTS))
-
-    monkeypatch.setattr(train, "act", idle)
-    assert not train.run(tmp_path, "cpu", episodes=1, seed=5)
-    assert len(seen) == env.unwrapped.max_episode_steps == 300
-    assert all(torch.equal(task, torch.from_numpy(reach)) for task in seen)
+        reach = saved["reach_red"]
+        assert all(not np.array_equal(reach, saved[f"reach_{color}"]) for color in ("green", "blue", "yellow"))
+    assert (tmp_path / "model.safetensors").is_file()
+    assert (tmp_path / "config.json").is_file()
 
 
 def test_scene_draw_and_reset():
     with pick_cube.PickCubeEnv(render=False) as env:
         model = env.model
-        geom = model.geom(scene.CUBE_GEOM).id
         for _ in range(100):
             friction = model.geom_friction[env._fingertips].copy()
             env.randomize_scene()
@@ -236,6 +221,7 @@ def test_scene_draw_and_reset():
             assert not np.array_equal(drawn, friction)
             env.reset()
             assert np.array_equal(model.geom_friction[env._fingertips], drawn)
+            geom = model.geom(f"cube_{env.target_color}_geom").id
             size = model.geom_size[geom]
             assert 0.0199 <= 2 * size[0] <= 0.0201
             assert env.critic_state[2] == pytest.approx(size[0])
@@ -247,7 +233,7 @@ def test_scene_draw_and_reset():
 
 def test_success_requires_release_in_live_bin(monkeypatch):
     with pick_cube.PickCubeEnv(render=False) as env:
-        trash = env.data.qpos[env._trash_qpos : env._trash_qpos + 7]
+        trash = env.data.qpos[scene.trash_qpos(env.model) : scene.trash_qpos(env.model) + 7]
         cube = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
         cube[:] = [*trash[:2], scene.trash_bottom(env.model) + env._cube.size / 2]
         mujoco.mj_forward(env.model, env.data)
@@ -281,9 +267,10 @@ def test_stage_advances_only_on_its_own_weighted_term():
     for name, term, threshold in (("reach", "reach", 0.8), ("grasp", "lift", 0.5), ("carry", "place", 0.5), ("release", "success", 0.5)):
         rewards = pick_cube.REWARD_WEIGHTS.copy()
         rewards[term] *= threshold
-        assert not stage.advance(rewards)
+        assert not stage.reached(rewards)
         assert stage.name == name
-        assert stage.advance(pick_cube.REWARD_WEIGHTS)
+        assert stage.reached(pick_cube.REWARD_WEIGHTS)
+        stage.advance()
     assert stage.name == "release"
 
 
@@ -297,3 +284,99 @@ def test_size_noise_is_relative_to_configured_cube():
             env.randomize_scene()
             env.reset()
             assert env.critic_state[2] == pytest.approx(0.0221 / 2)
+
+
+def test_reach_needs_visible_requested_color_and_pointing():
+    # 两个目标都在画面里，机械爪只指向红色。只改指令，场景和本体观测必须不变。
+    frames = []
+    for color in ("red", "green"):
+        with pick_cube.PickCubeEnv(pick_cube.PickCubeConfig(target_color=color)) as env:
+            data = env.data
+            data.qpos[env._joint_qpos] = [0.45, -1.05, 1.05, 1.4, 0, so101.GRIPPER_MID]
+            mujoco.mj_forward(env.model, data)
+            pinch = data.site_xpos[env._grasp_site]
+            forward = pinch - data.xpos[env._fixed_jaw]
+            target = pinch + forward * ((env._cube.size / 2 - pinch[2]) / forward[2])
+            for name, xy in zip(scene.COLORS, (target[:2], target[:2] + [0.04, 0], [0.20, -0.14], [0.14, -0.15]), strict=True):
+                data.joint(f"cube_{name}_joint").qpos[:2] = xy
+            mujoco.mj_forward(env.model, data)
+            frames.append((env._observe(), data.qpos.copy(), env.model.geom_rgba.copy()))
+            diagnostics = env._diagnostics()
+            assert diagnostics["target_visible"]
+            assert (env._reward_terms(diagnostics)["reach"] > 0.8) == (color == "red")
+            if color == "red":
+                # 蓝块遮住红块，即使方向完全正确也不能晋级。
+                data.joint("cube_blue_joint").qpos[:3] = (target + data.cam_xpos[env._camera]) / 2
+                mujoco.mj_forward(env.model, data)
+                assert env._reward_terms(env._diagnostics())["reach"] == 0
+    for left, right in zip(frames[0][1:], frames[1][1:], strict=True):
+        np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(frames[0][0]["agent_pos"], frames[1][0]["agent_pos"])
+    np.testing.assert_allclose(frames[0][0]["pixels"]["wrist_cam"], frames[1][0]["pixels"]["wrist_cam"], atol=1)
+
+
+def test_color_curriculum_and_subtask_rewards():
+    from walkbaby.train import SUBTASKS
+    from walkbaby.train import Curriculum
+    from walkbaby.train import Stage
+
+    curriculum = Curriculum(12, "grasp", None)
+    rewards = pick_cube.REWARD_WEIGHTS.copy()
+    for color in scene.COLORS:
+        stage = Stage()
+        curriculum.update(stage, color, rewards, False)
+        assert stage.name == "reach"  # 四种颜色都已命中，但还没有练满 6 步。
+    curriculum.update(stage, "red", rewards, False)
+    curriculum.update(stage, "red", dict(rewards, reach=0), False)
+    assert stage.name == curriculum.phase.name == "reach"
+    curriculum.update(stage, "red", rewards, False)
+    assert stage.name == curriculum.phase.name == "grasp"
+    for color in scene.COLORS:
+        stage = Stage()
+        curriculum.update(stage, color, dict(rewards, reach=0), False)
+        assert stage.name == "reach"
+        curriculum.update(stage, color, rewards, False)
+        curriculum.update(stage, color, rewards, False)
+        assert stage.name == "grasp"
+    assert curriculum.phase.name == "grasp"
+
+    curriculum = Curriculum(8, "release", "red")
+    stage = Stage()
+    for phase in ("reach", "grasp", "carry", "release"):
+        assert curriculum.phase.name == stage.name == phase
+        curriculum.update(stage, "red", rewards, False)
+        assert stage.name == phase
+        curriculum.update(stage, "red", rewards, False)
+    for spec in SUBTASKS.values():
+        assert spec["done"][0] in spec["reward"]
+    assert set(SUBTASKS["reach"]["reward"]) == {"search", "reach"}
+    assert "approach" in SUBTASKS["grasp"]["reward"]
+    assert "grasp" not in SUBTASKS["release"]["reward"]
+
+
+def test_distractors_are_not_targets():
+    with pick_cube.PickCubeEnv(pick_cube.PickCubeConfig(target_color="blue"), render=False) as env:
+        for _ in range(10):
+            env.randomize_scene()
+            env.reset()
+            assert env.target_color == "blue"
+            positions = np.array([env.data.body(f"cube_{color}").xpos.copy() for color in scene.COLORS])
+            a, b = np.triu_indices(len(scene.COLORS), 1)
+            assert np.all(np.linalg.norm(positions[a] - positions[b], axis=1) >= 2 * env._cube.size)
+            np.testing.assert_allclose(env.critic_state, env.data.body("cube_blue").xpos)
+            env.data.joint("cube_red_joint").qpos[:3] = [*env._trash_x, scene.trash_bottom(env.model) + env._cube.size / 2]
+            mujoco.mj_forward(env.model, env.data)
+            assert not env._inside_trash()
+            env.reset()
+            np.testing.assert_array_equal(positions, [env.data.body(f"cube_{color}").xpos for color in scene.COLORS])
+
+
+def test_carry_requires_clearance_and_alignment(monkeypatch):
+    with pick_cube.PickCubeEnv(render=False) as env:
+        monkeypatch.setattr(env, "_pinched", lambda: True)
+        cube = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
+        height = scene.trash_top(env.model) + env._cube.size / 2
+        for offset, dz, ready in ((0, -0.005, False), (scene.trash_width(env.model) / 2, 0.005, False), (0, 0.005, True)):
+            cube[:] = env.data.xpos[env._trash_body] + [offset, 0, height + dz]
+            mujoco.mj_forward(env.model, env.data)
+            assert (env._reward_terms(env._diagnostics())["place"] > 0.5) == ready

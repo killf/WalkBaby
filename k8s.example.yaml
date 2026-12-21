@@ -12,7 +12,7 @@ spec:
       containers:
         - name: trainer
           image: walkbaby:latest
-          args: ["train", "--out", "/app/logs/rl"]
+          args: ["--out", "/app/logs/rl"]
           resources:
             requests:
               cpu: "4"

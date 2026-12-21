@@ -23,9 +23,8 @@ contract: the rules below are the ones that break the policy when they break.
 ```bash
 uv sync --extra cuda --extra lerobot    # the GPU stack + LeRobot's RL stack
 uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q    # the smoke test
-MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu   # always run this first
-uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl
-uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl
+MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train --steps 60 --device cpu   # always run this first
+uv run --extra cuda --extra lerobot python -m walkbaby.train --out logs/rl
 ```
 
 The smoke test catches ~95 % of config errors in under a minute. Never launch a
@@ -106,7 +105,7 @@ interface to the deployment side.
   that is only the image: LeRobot's `VanillaObservationProcessorStep` divides
   it by 255, and the state reaches the policy in the environment's own units.
   There is no mean/std normalizer in the pipeline yet — if one is added, it
-  goes inside the graph, because in-sim play applies the training path anyway
+  goes inside the graph, because the training loop already applies the scaling
   and would hide a missing one. Never hand-convert a checkpoint.
 - **Policies are UNFILTERED** (no action low-pass in training). Don't add EMA
   filtering without a matched runtime flag and a transfer test.
@@ -120,7 +119,7 @@ interface to the deployment side.
   episode boundaries.
 - **A step never resets.** When an episode ends the environment stays where it
   ended; the caller calls `reset()` to start the next one. Every caller —
-  the runner, `play`, the scripts — resets explicitly.
+  the runner and the scripts — resets explicitly.
 - **`step(action)` commands the arm; `step_idle()` does not.** The viewer has
   no policy to draw an action from, so it steps through the physics without
   one and the arm holds its pose.
@@ -269,7 +268,7 @@ the violation.
   its episodes on `ee_workspace_collision` within a few steps; that is the arm
   being thrown at the floor, not a bug.
 - **Measure before theorizing.** When a run "fails", evaluate the actual
-  checkpoint with `play` before changing rewards. Sim metrics can pass while
+  checkpoint before changing rewards. Sim metrics can pass while
   the frames fail the human eye.
 - **The reward's own scales can be a curriculum.** `reach` has two kernels — the
   distance to the cube and the angle between the closing direction and the

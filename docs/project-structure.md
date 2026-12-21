@@ -15,7 +15,7 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 | Item | Content |
 | --- | --- |
 | Embodiments | `arm_only` (follower arm, base fixed on the floor) is implemented. `lekiwi` (arm + three-wheel omni base) is designed, not implemented |
-| Task | Pick a 20 mm cube off the floor and place it into the trash can beside it; the cube's colour and position are redrawn whenever a scene is drawn |
+| Task | Pick a 20 mm cube off the floor and place it into the trash can beside it; the target colour and the four cube positions are redrawn whenever a scene is drawn |
 | Observation | Wrist-camera image, joint state and the sub-task's instruction — the shape LeRobot's ecosystem expects |
 | Training | One MuJoCo simulation per environment, physics on the CPU, SAC on LeRobot's own RL stack, no other framework |
 | Deployment | LeRobot `so101_follower` / `lekiwi` drivers, policy exported to ONNX |
@@ -83,8 +83,7 @@ WalkBaby/
 │                                      # scene in Gymnasium's vocabulary, the SAC loop,
 │                                      # the stage orchestration, and the environment as
 │                                      # LeRobot's EnvConfig describes it:
-│                                      # `python -m walkbaby.train` has a train and a
-│                                      # play mode
+│                                      # `python -m walkbaby.train` starts training
 └── tests/test_smoke.py               # one smoke test: the scene, the task, the policy, the log
 ```
 
@@ -150,7 +149,7 @@ out. Everything else the repository asserts about itself is written down in
 - The joint target is rate-limited to 0.05 rad per joint per step from the measured position, the same rule LeRobot's driver applies (`max_relative_target`).
 - On every run, every `reward/<penalty>` column in `logs/rl/progress.csv` is ≤ 0.
 - The action is normalized per joint: `0` is HOME, `±1` is that joint's limit. One global scale cannot serve both the gripper (which must close onto the cube) and the arm (which must turn to reach the cube).
-- `grasp` means the cube is pinched between the two jaws — both touch it and their normals oppose. `lift` is a ramp from the floor, so a cube lying on the floor scores zero. `reach` pays for the position *and* for the closing angle against the cube's faces.
+- `grasp` means the cube is pinched between the two jaws — both touch it and their normals oppose. `lift` is a ramp from the floor, so a cube lying on the floor scores zero. `reach` pays for seeing and pointing at the requested colour. In grasp, `approach` pays for position and jaw alignment.
 - The scalar the RL optimizes is the current stage's own positive terms plus every penalty (`pick_cube.subtask_reward`); the other stages' positive terms are never paid, and a stage that needs a gate also pays that gate.
 - A time-limit truncation is not a termination: the transition is stored with `done=False` so the critic still bootstraps from the truncated next state.
 - The replay buffer holds `min(steps, 10 000)` transitions. Each one stores two 128×96 float32 images, so a 100 000-step run would otherwise need ~30 GB of RAM.
@@ -161,10 +160,9 @@ One thread links entry point, data and result:
 
 1. `uv sync --extra cuda --extra lerobot` creates the environment.
 2. `uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q` passes the smoke test.
-3. `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu` smoke-tests shapes, NaN and reward signs locally.
-4. `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl` trains; metrics land in `logs/rl/progress.csv`, the policy next to it.
-5. `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl` replays the trained policy and counts how many stages it finishes.
-6. Cluster training on a GPU node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit namespace, image and scheduling, then `kubectl apply -f k8s.yaml`.
+3. `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train --steps 60 --device cpu` smoke-tests shapes, NaN and reward signs locally.
+4. `uv run --extra cuda --extra lerobot python -m walkbaby.train --out logs/rl` trains; metrics land in `logs/rl/progress.csv`, the policy next to it.
+5. Cluster training on a GPU node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit namespace, image and scheduling, then `kubectl apply -f k8s.yaml`.
 
 ## 7. Open items
 

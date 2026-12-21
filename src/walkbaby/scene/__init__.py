@@ -18,9 +18,7 @@ from walkbaby.scene.so101 import ARM_BODY
 
 SCENE_XML: Path = Path(__file__).parent / "pick_cube.xml"  # 场景本身。MuJoCo 可以单独加载它。
 
-CUBE_BODY = "cube"
-CUBE_GEOM = "cube_geom"
-CUBE_JOINT = "cube_joint"
+COLORS = ("red", "green", "blue", "yellow")
 TRASH_BODY = "trash"
 TRASH_JOINT = "trash_joint"
 GROUND_GEOM = "ground_floor"
@@ -50,15 +48,13 @@ STYLES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class CubeSpec:
-    """立方体：尺寸、质量、颜色和它站在哪。"""
+    """四种颜色共用尺寸和质量，颜色在场景 XML 中定义。"""
 
     size: float = 0.020
     """边长，单位米。20 mm 是这只夹爪能稳夹的尺寸：实测小于它会被挤掉，大于它就
     卡在棱上夹不稳——30 mm 的立方体只有 1/9 能夹住，20 mm 有 8/9。"""
 
     mass: float = 0.010
-    color: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0)
-    position: tuple[float, float] = (0.18, -0.10)
 
 
 @dataclass(frozen=True)
@@ -124,22 +120,18 @@ def _update_box_bounds(model: mujoco.MjModel, body: int) -> None:
             bounds[:3], bounds[3:] = (low + high) / 2, (high - low) / 2
 
 
-def draw_scene(model: mujoco.MjModel, cube: CubeSpec, trash: TrashSpec, style: str, robot_color: RGBA | None) -> None:
-    """把一整个场景写进编译好的模型。
-
-    立方体、垃圾桶、地面和机械臂，全是绝对值。换个垃圾桶宽度就是场景文件里那个的
-    一个缩放。
-    """
-    # 立方体。边长 ``size``、质量 ``m`` 的立方体，惯量是 m * size^2 / 6。
-    geom = id_of(model, mujoco.mjtObj.mjOBJ_GEOM, CUBE_GEOM)
-    model.geom_size[geom] = (cube.size / 2.0,) * 3
-    model.geom_rgba[geom] = cube.color
-    body = id_of(model, mujoco.mjtObj.mjOBJ_BODY, CUBE_BODY)
+def draw_cube(model: mujoco.MjModel, name: str, cube: CubeSpec, xy: np.ndarray, yaw: float) -> None:
+    body = model.body(f"cube_{name}").id
+    geom = model.geom(f"cube_{name}_geom").id
+    model.geom_size[geom] = cube.size / 2
     model.body_mass[body] = cube.mass
-    model.body_inertia[body] = cube.mass * cube.size**2 / 6.0
-
+    model.body_inertia[body] = cube.mass * cube.size**2 / 6
     _update_box_bounds(model, body)
+    start = model.joint(f"cube_{name}_joint").qposadr[0]
+    model.qpos0[start : start + 7] = (*xy, cube.size / 2, np.cos(yaw / 2), 0, 0, np.sin(yaw / 2))
 
+
+def draw_scene(model: mujoco.MjModel, trash: TrashSpec, style: str, robot_color: RGBA | None) -> None:
     # 垃圾桶。MuJoCo 的颜色取自 geom，不是材质。
     width = trash_width(model)
     scale = (trash.inner / width) if trash.inner is not None else 1.0

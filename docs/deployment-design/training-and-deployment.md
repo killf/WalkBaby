@@ -19,7 +19,7 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ### 1.2 Division of work
 
-**[confirmed]** The development machine does everything: model validation, the smoke test, full training runs, replay and ONNX export. The cluster is an option for longer runs, not a requirement.
+**[confirmed]** The development machine does everything: model validation, the smoke test, full training runs and checkpoint saving. The cluster is an option for longer runs, not a requirement.
 
 ## 2. Dependencies and versions
 
@@ -84,7 +84,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 
 | Item | Value | Reason |
 | --- | --- | --- |
-| Args | `train --out /app/logs/rl` | The commands of §5; the image's entrypoint already is `python -m walkbaby.train` |
+| Args | `--out /app/logs/rl` | The commands of §5; the image's entrypoint already is `python -m walkbaby.train` |
 | GPU | `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values |
 | Resources | 4 CPU / 8Gi / 20Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
 | Logs | A `walkbaby-logs` PVC mounted at `/app/logs` | Checkpoints and `progress.csv` survive the pod |
@@ -99,9 +99,8 @@ The manifest is the single source of truth; there is no submit script and no tem
 | `uv sync --extra cuda --extra lerobot` | Create the environment: physics, the cu128 torch build and LeRobot's RL stack |
 | `uv sync --extra cuda --extra lerobot --extra export` | Adds `onnx` for the export step |
 | `uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q` | The smoke test: the scene, the task, the policy, the log |
-| `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu` | Smoke test: shapes, NaN, reward terms computable |
-| `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl` | Full training: one policy through all four stages |
-| `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl` | Replay the trained policy and count how many stages it finishes |
+| `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train --steps 60 --device cpu` | Smoke test: shapes, NaN, reward terms computable |
+| `uv run --extra cuda --extra lerobot python -m walkbaby.train --out logs/rl` | Full training: one policy through all four stages |
 
 `uv run` re-syncs the environment, so it has to repeat the extra: without it the accelerator build is uninstalled and replaced by a CPU-only torch.
 
@@ -225,7 +224,7 @@ The arm's zero pose and direction come from the real kit's calibration file; the
 | Smoke test fails | Do not launch a long run; fix the configuration first |
 | Training produces NaN | The `nan` end condition stops the episode and shows up in `info["causes"]`; the next episode starts from a fresh scene |
 | A penalty term goes positive | The reward sign convention is broken ([Task Design §2.5](../task-design/pick-cube.md)); stop and fix the task's reward methods, do not tune weights |
-| A run "fails" | Evaluate the actual checkpoint with `play` before changing rewards |
+| A run "fails" | Evaluate the actual checkpoint before changing rewards |
 | Export | Not implemented yet; when it is, the normalizer and the `/255` scaling have to be baked into the graph, and a checkpoint must never be hand-converted |
 | Image build fails on the cluster | Compare the cluster's driver version against the image's CUDA base before changing the base image |
 
