@@ -1,5 +1,5 @@
-"""WalkBaby：LeKiwi 移动机械臂及其从臂的 RL 训练环境。纯 MuJoCo，LeRobot 自带的 RL 栈。
+"""WalkBaby：基于 MuJoCo 的机械臂任务。
 
-``scene`` 掌管模型，``tasks`` 掌管 MDP，``train`` 掌管学习。环境是一个 Gymnasium
-环境，注册名为 ``gym_walkbaby/pick_cube``，通过 ``python -m walkbaby.train`` 训练。
+scene 定义模型，tasks 在同一模块中定义环境、初始条件、目标和奖励。
+只有 train 依赖 LeRobot 的学习栈。
 """

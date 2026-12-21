@@ -23,7 +23,7 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ## 2. Dependencies and versions
 
-**[confirmed]** The runtime dependencies are `mujoco`, `numpy` and `gymnasium`; PyTorch is an extra because its wheels are published per hardware stack. What a training framework would normally bring — the SAC algorithm, the Gaussian actor, the replay buffer — comes from `lerobot.rl`; what is ours is the sub-task split, the CLIP text encoder, the scene's Gymnasium glue and the logger, all in `src/walkbaby/train.py`.
+**[confirmed]** The runtime dependencies are `mujoco`, `numpy` and `gymnasium`; PyTorch is an extra because its wheels are published per hardware stack. What a training framework would normally bring — the SAC algorithm, the Gaussian actor, the replay buffer — comes from `lerobot.rl`; what is ours is the task definition in `src/walkbaby/tasks/pick_cube.py` and the CLIP encoder, LeRobot integration and logger in `src/walkbaby/train.py`.
 
 | Package | Version | Note |
 | --- | --- | --- |

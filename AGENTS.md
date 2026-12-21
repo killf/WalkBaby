@@ -52,13 +52,12 @@ build artefacts: `.gitignore` ignores `__pycache__` and `*.py[cod]`.
 
 ## Repo map
 
-`scene` owns the model — `scene/pick_cube.xml` plus the Python that writes a
-run's parameters into the compiled model. `tasks` owns the MDP:
-`tasks/pick_cube.py` holds the rewards, the randomization and the terminations
-next to the thing they reward. `train.py` owns the learning: the four stages,
-the CLIP instruction encoder, the SAC loop and the stage orchestration.
-`scene` and `tasks` stay LeRobot-free; `train.py` is the one place that talks
-to both. The ONNX file plus the observation/action contract remain the only
+`scene` owns the model: `scene/pick_cube.xml` and its model writers in `scene/pick_cube.py`.
+In `tasks/pick_cube.py`, `PickCubeEnv` owns control, simulation, scene draws,
+observations and reset. Each stage inherits from it and from the shared `Task` in
+`tasks/__init__.py` and defines its own initial state, goal, rewards and weights. Training shares one simulation across stages.
+Only `train.py` talks to LeRobot:
+it encodes the instructions with CLIP and runs SAC. The ONNX file plus the observation/action contract remain the only
 interface to the deployment side.
 
 ## Invariants — do not break these
@@ -258,7 +257,7 @@ the violation.
   from a scale that got stricter. The diagnostic columns are raw metres and
   radians, so they compare across stages.
 - The scalar the RL optimizes is the current stage's positive terms **plus
-  every penalty** (`pick_cube.subtask_reward`). A stage pays every term up to
+  every penalty** (`Task.step_idle`). A stage pays every term up to
   its own — the prerequisites included, so the policy stays where the stage
   needs it — but never a later stage's term, so it cannot farm a cheaper
   reward that belongs further down the sequence. A stage that needs a gate
@@ -275,7 +274,7 @@ the violation.
   cube's face normals — and both have to end up tight enough for a real grip.
   Started tight, the reward sat at 1e-3 for 2 000 steps: the policy was 20 cm
   away and got nothing to learn from. They now start wide and tighten with the
-  run's progress ratio (`REACH_CURRICULUM`). Tighten gently: a step that
+  run's progress ratio (`APPROACH_CURRICULUM`). Tighten gently: a step that
   shrinks the kernel faster than the policy improves cuts the signal it is
   currently learning from.
 - Report what rollouts actually show, not "it works".

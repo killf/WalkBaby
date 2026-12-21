@@ -9,7 +9,7 @@ import mujoco.viewer
 
 from walkbaby.tasks import pick_cube
 
-env = pick_cube.PickCubeEnv(render=False)
+env = pick_cube.ReachTask(render=False)
 with mujoco.viewer.launch_passive(env.model, env.data) as viewer:
     while viewer.is_running():
         env.step_idle()

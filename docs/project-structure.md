@@ -64,38 +64,47 @@ WalkBaby/
 │   └── pick-cube-policy-architecture.drawio
 ├── src/walkbaby/
 │   ├── scene/
-│   │   ├── pick_cube.xml            # THE SCENE: one MJCF file MuJoCo can load on its own
-│   │   ├── __init__.py              # the only Python in the scene: loads that file, owns
-│   │   │                            # the configuration, writes the randomized parameters
-│   │   │                            # into the compiled model, and draws the wrist camera
+│   │   ├── __init__.py              # shared renderer and model utilities
+│   │   ├── pick_cube.xml            # standalone MJCF, all paths relative to this file
+│   │   ├── pick_cube.py             # model loading, geometry and parameter writes
 │   │   ├── so101/                   # Menagerie SO-101: the fragment the scene includes,
 │   │   │                            # its meshes, its LICENSE (Apache-2.0), and the arm's
 │   │   │                            # names and HOME pose in __init__.py
 │   │   ├── ground/assets/           # the ten CC0 photographs of real surfaces
 │   │   └── trash/                   # the trash can the cube goes into: open_box.xml,
 │   │                                # its photograph and its licence
-│   ├── tasks/
-│   │   ├── __init__.py               # the task package
-│   │   └── pick_cube.py              # tuned constants + PickCubeEnv: model, step loop,
-│   │                                # randomization, rewards and terminations; a Gymnasium
-│   │                                # env, registered as gym_walkbaby/pick_cube
-│   └── train.py                       # the four sub-task stages, the CLIP encoder, the
-│                                      # scene in Gymnasium's vocabulary, the SAC loop,
-│                                      # the stage orchestration, and the environment as
-│                                      # LeRobot's EnvConfig describes it:
-│                                      # `python -m walkbaby.train` starts training
+│   ├── tasks/__init__.py            # Task: Gymnasium transitions and scoring contract
+│   ├── tasks/pick_cube.py           # environment, task, stages and Gymnasium registration
+│   └── train.py                     # CLIP and LeRobot SAC, logging and checkpoints
 └── tests/test_smoke.py               # one smoke test: the scene, the task, the policy, the log
 ```
 
 ## 3. Module layering and dependency direction
 
-Dependencies point one way: `train` → `tasks` → `scene` → `mujoco`.
+A task combines **an environment, initial conditions, goals and rewards**.
+The dependency direction is `train → tasks/<name>.py → scene → MuJoCo`.
+Only the training layer imports LeRobot.
 
-- `scene/` owns the model: `pick_cube.xml` describes the scene — the arm, the floor, the cube, the trash can, the render groups and the photographs — and `__init__.py` is the only Python there: it loads that file, owns the scene's configuration and writes the parameters a run randomizes into the compiled model.
-- `tasks/` owns the MDP, one module per task: `PickCubeEnv` owns the model, the physics, the camera and the episode loop, and holds its own rewards, terminations and randomization as methods — there is no separate reward module, so a reward cannot drift away from the task that uses it.
-- `train.py` owns the decomposition of that MDP into language-conditioned stages, and the learning on top of it. It is also where LeRobot's glue lives: the environment is built by its gym id, and `EnvConfig` declares that id to LeRobot's tooling.
-- `tests/` depends on the whole stack, and needs no GPU for the scene part.
-- `scene/` and `tasks/` stay LeRobot-free; `train.py` is the one place that talks to both: it reads the scene through the task's own interface and speaks LeRobot's. The ONNX file and the observation/action contract are the only interface to the deployment side.
+- Each task selects a model from `scene/`. Its `randomize_scene` draws parameters and
+  writes them into the model. Reset restores that draw without resampling it.
+- `PickCubeEnv` provides physics, sensors and control. The four stages inherit
+  from both `Task` and `PickCubeEnv`. Each defines its initial state, instruction,
+  reward function, weights and completion threshold.
+- Gymnasium starts at `ReachTask`. Standalone stages start at HOME, aligned
+  with the cube, holding it above the floor, or holding it above the bin,
+  respectively. Curriculum transitions only switch scoring and instructions;
+  they never replay these standalone setups.
+- During training, `step` returns the scalar for the instruction used **before**
+  the action. The next observation uses the new instruction. Resets restart
+  the episode stage, not the run's curriculum. Only the active task and shared penalties are scored.
+  Inactive terms are logged as zero to keep CSV columns stable.
+- `train.py` encodes the task's prompts, uses the scalar returned by the
+  environment and stores transitions. It does not compute goal thresholds or
+  select reward terms.
+
+To add another task, supply its model and task module, register its Gymnasium
+ID there, and connect its configuration and prompts at the training entry point.
+Reuse the SO-101 control path and SAC loop rather than copying either.
 
 ## 4. Shared versus per-embodiment differences
 
@@ -150,7 +159,7 @@ out. Everything else the repository asserts about itself is written down in
 - On every run, every `reward/<penalty>` column in `logs/rl/progress.csv` is ≤ 0.
 - The action is normalized per joint: `0` is HOME, `±1` is that joint's limit. One global scale cannot serve both the gripper (which must close onto the cube) and the arm (which must turn to reach the cube).
 - `grasp` means the cube is pinched between the two jaws — both touch it and their normals oppose. `lift` is a ramp from the floor, so a cube lying on the floor scores zero. `reach` pays for seeing and pointing at the requested colour. In grasp, `approach` pays for position and jaw alignment.
-- The scalar the RL optimizes is the current stage's own positive terms plus every penalty (`pick_cube.subtask_reward`); the other stages' positive terms are never paid, and a stage that needs a gate also pays that gate.
+- The scalar the RL optimizes is the current stage's own positive terms plus every penalty (`Task.step_idle`); the other stages' positive terms are never paid, and a stage that needs a gate also pays that gate.
 - A time-limit truncation is not a termination: the transition is stored with `done=False` so the critic still bootstraps from the truncated next state.
 - The replay buffer holds `min(steps, 10 000)` transitions. Each one stores two 128×96 float32 images, so a 100 000-step run would otherwise need ~30 GB of RAM.
 

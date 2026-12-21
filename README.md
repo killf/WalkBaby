@@ -11,14 +11,10 @@ Every instruction names the target colour. Only the critic gets its position.
 
 ```
 src/walkbaby/
-├── scene/     the scene: one MJCF file (pick_cube.xml) plus the Python that
-│              loads it, owns its configuration and writes the randomized
-│              parameters into the compiled model
-├── tasks/     the MDP, one module per task: PickCubeEnv, its rewards, its
-│              randomization, registered as the Gymnasium env gym_walkbaby/pick_cube
-└── train.py   the learning: the four sub-task stages, the CLIP instruction
-               encoder, the SAC loop and the orchestration — one policy walks
-               the stages of an episode — `python -m walkbaby.train`
+├── scene/             MJCF, assets and model writers, including pick_cube.py
+├── tasks/__init__.py   Task: shared step, reset and scoring contract
+├── tasks/pick_cube.py  physics, observations, initialization, rewards and four stages
+└── train.py           CLIP, LeRobot SAC, replay buffer, logs and checkpoints
 ```
 
 ## Commands

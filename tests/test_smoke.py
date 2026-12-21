@@ -12,9 +12,11 @@ import mujoco
 import numpy as np
 import pytest
 
-from walkbaby import scene
+from walkbaby.scene import pick_cube as scene
 from walkbaby.scene import so101
 from walkbaby.tasks import pick_cube
+from walkbaby.tasks.pick_cube import DECIMATION
+from walkbaby.tasks.pick_cube import MAX_RELATIVE_TARGET
 
 PENALTIES = ("action_rate", "joint_pos_limits", "joint_vel_hinge")
 """惩罚项。按符号约定，它们每一个都 <= 0。"""
@@ -29,31 +31,31 @@ GRASP_POSE = np.array([0.832, 0.064, 0.596, 0.434, -1.527, so101.GRIPPER_MID])
 
 def test_the_scene_and_the_task_run():
     """场景能加载，任务能步进，符号是对的。"""
-    env = pick_cube.PickCubeEnv(seed=0, render=False)
+    env = pick_cube.ReachTask(seed=0, render=False)
     try:
         # 控制率：1/240 秒 x 8 = 1/30 秒，正好是 LeRobot 驱动的上限。
-        assert env.model.opt.timestep * pick_cube.DECIMATION == pytest.approx(1.0 / 30.0)
+        assert env.model.opt.timestep * DECIMATION == pytest.approx(1.0 / 30.0)
 
         observation, _ = env.reset()
         assert env.observation_space.contains(observation)
 
         _, _, _, _, info = env.step(np.zeros(env.action_dim))
-        assert set(info["rewards"]) == set(pick_cube.REWARD_WEIGHTS)
+        assert set(info["rewards"]) == set(pick_cube.ReachTask.REWARD_WEIGHTS) | set(PENALTIES)
         assert set(info["causes"]) == set(pick_cube.CAUSES)
         for name in PENALTIES:
             assert info["rewards"][name] <= 0.0, f"{name} went positive"
 
         # 策略拿到的标量奖励 = 这个阶段的正项 + 全部惩罚项。
-        _, _, _, _, info = env.step(np.ones(env.action_dim))
-        paid = pick_cube.subtask_reward(info["rewards"], ("reach",))
-        assert paid == pytest.approx(info["rewards"]["reach"] + sum(info["rewards"][p] for p in PENALTIES))
-        assert paid < info["rewards"]["reach"], "惩罚项没有进到目标里"
+        _, paid, _, _, info = env.step(np.ones(env.action_dim))
+        positive = info["rewards"]["search"] + info["rewards"]["reach"]
+        assert paid == pytest.approx(positive + sum(info["rewards"][p] for p in PENALTIES))
+        assert paid < positive, "惩罚项没有进到目标里"
 
         # 目标限速：照抄 LeRobot 驱动的规则，真机才跟得上，策略也才学得起来。
         before = env.data.qpos[env._joint_qpos].copy()
         env.step(np.ones(env.action_dim))
         drift = np.abs(env.data.ctrl[env._actuators] - before).max()
-        assert drift <= pick_cube.MAX_RELATIVE_TARGET + 1e-6, "目标没有被限速"
+        assert drift <= MAX_RELATIVE_TARGET + 1e-6, "目标没有被限速"
 
         # actor 看不到立方体，只有 critic 看得到。
         noise_state = env.rng.bit_generator.state
@@ -92,7 +94,7 @@ def test_the_gripper_can_pinch_the_cube():
     * 立方体曾经是 30 mm，夹爪只能卡住它的棱；
     * ``lift`` 曾经把"立方体躺在地上"算成满分。
     """
-    env = pick_cube.PickCubeEnv(seed=0, render=False)
+    env = pick_cube.GraspTask(seed=0, render=False)
     try:
         # 动作 -1 是夹爪合到底。
         env.reset()
@@ -132,7 +134,7 @@ def test_the_gripper_can_pinch_the_cube():
                 _, _, terminated, truncated, info = env.step(env._action_for(pose))
                 assert not terminated and not truncated
             assert info["rewards"]["grasp"] > 0
-            assert env.critic_state[2] - start[2] > pick_cube.LIFT_HEIGHT
+            assert env.critic_state[2] - start[2] > env.LIFT_HEIGHT
         assert np.linalg.norm((env.critic_state - start)[:2]) > 0.04
     finally:
         env.close()
@@ -152,7 +154,7 @@ def test_the_actor_cannot_see_the_cube():
     from walkbaby.train import to_tensors
 
     try:
-        env = pick_cube.PickCubeEnv(seed=0, render=True)
+        env = pick_cube.ReachTask(seed=0, render=True)
     except mujoco.FatalError as exc:  # 没有 GL 上下文
         pytest.skip(f"no rendering context: {exc}")
     try:
@@ -174,7 +176,7 @@ def test_the_actor_cannot_see_the_cube():
 def test_the_training_stack_runs(tmp_path, monkeypatch):
     """RL 栈跑在真场景上：策略能动，日志能落盘。"""
     try:
-        env = pick_cube.PickCubeEnv(seed=0, render=True)
+        env = pick_cube.ReachTask(seed=0, render=True)
     except mujoco.FatalError as exc:  # 没有 GL 上下文
         pytest.skip(f"no rendering context: {exc}")
     env.close()
@@ -212,7 +214,7 @@ def test_the_training_stack_runs(tmp_path, monkeypatch):
 
 
 def test_scene_draw_and_reset():
-    with pick_cube.PickCubeEnv(render=False) as env:
+    with pick_cube.ReachTask(render=False) as env:
         model = env.model
         for _ in range(100):
             friction = model.geom_friction[env._fingertips].copy()
@@ -232,7 +234,7 @@ def test_scene_draw_and_reset():
 
 
 def test_success_requires_release_in_live_bin(monkeypatch):
-    with pick_cube.PickCubeEnv(render=False) as env:
+    with pick_cube.ReleaseTask(render=False) as env:
         trash = env.data.qpos[scene.trash_qpos(env.model) : scene.trash_qpos(env.model) + 7]
         cube = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
         cube[:] = [*trash[:2], scene.trash_bottom(env.model) + env._cube.size / 2]
@@ -261,17 +263,36 @@ def test_success_requires_release_in_live_bin(monkeypatch):
 
 
 def test_stage_advances_only_on_its_own_weighted_term():
-    from walkbaby.train import Stage
-
-    stage = Stage()
-    for name, term, threshold in (("reach", "reach", 0.8), ("grasp", "lift", 0.5), ("carry", "place", 0.5), ("release", "success", 0.5)):
-        rewards = pick_cube.REWARD_WEIGHTS.copy()
+    expected = (("reach", "reach", 0.8), ("grasp", "lift", 0.5), ("carry", "place", 0.5), ("release", "success", 0.5))
+    for stage, (name, term, threshold) in zip(pick_cube.TASKS, expected, strict=True):
+        rewards = stage.REWARD_WEIGHTS.copy()
         rewards[term] *= threshold
         assert not stage.reached(rewards)
         assert stage.name == name
-        assert stage.reached(pick_cube.REWARD_WEIGHTS)
-        stage.advance()
-    assert stage.name == "release"
+        assert stage.reached(stage.REWARD_WEIGHTS)
+
+
+@pytest.mark.parametrize("task", pick_cube.TASKS)
+def test_individual_task_uses_its_own_rules(task):
+    with task(pick_cube.PickCubeConfig(target_color="red"), render=False) as env:
+        assert isinstance(env, pick_cube.PickCubeEnv) and isinstance(env, pick_cube.Task)
+        assert env.instruction == f"{task.name}_red"
+        start = env.data.qpos.copy()
+        if task is pick_cube.ReachTask:
+            np.testing.assert_allclose(start[env._joint_qpos], env._home)
+        elif task is pick_cube.GraspTask:
+            assert not env._pinched() and env._diagnostics()["pinch_distance"] < env._cube.size
+        else:
+            assert env._pinched() and env.critic_state[2] > scene.trash_top(env.model)
+            above_bin = np.linalg.norm(env.critic_state[:2] - env._trash_x) < scene.trash_width(env.model) / 2
+            assert bool(above_bin) == (task is pick_cube.ReleaseTask)
+        _, reward, _, _, info = env.step(np.zeros(env.action_dim))
+        assert set(info["rewards"]) == set(task.REWARD_WEIGHTS) | set(PENALTIES)
+        env.reset()
+        np.testing.assert_array_equal(start, env.data.qpos)
+        assert info["stage"] == task.name
+        assert info["reached"] == task.reached(info["rewards"])
+        assert reward == pytest.approx(sum(info["rewards"].values()))
 
 
 def test_size_noise_is_relative_to_configured_cube():
@@ -279,7 +300,7 @@ def test_size_noise_is_relative_to_configured_cube():
         cube=scene.CubeSpec(size=0.022),
         randomization=pick_cube.RandomizationConfig(cube_size_offset=(0.0001, 0.0001)),
     )
-    with pick_cube.PickCubeEnv(config, render=False) as env:
+    with pick_cube.ReachTask(config, render=False) as env:
         for _ in range(3):
             env.randomize_scene()
             env.reset()
@@ -290,7 +311,7 @@ def test_reach_needs_visible_requested_color_and_pointing():
     # 两个目标都在画面里，机械爪只指向红色。只改指令，场景和本体观测必须不变。
     frames = []
     for color in ("red", "green"):
-        with pick_cube.PickCubeEnv(pick_cube.PickCubeConfig(target_color=color)) as env:
+        with pick_cube.ReachTask(pick_cube.PickCubeConfig(target_color=color)) as env:
             data = env.data
             data.qpos[env._joint_qpos] = [0.45, -1.05, 1.05, 1.4, 0, so101.GRIPPER_MID]
             mujoco.mj_forward(env.model, data)
@@ -303,12 +324,12 @@ def test_reach_needs_visible_requested_color_and_pointing():
             frames.append((env._observe(), data.qpos.copy(), env.model.geom_rgba.copy()))
             diagnostics = env._diagnostics()
             assert diagnostics["target_visible"]
-            assert (env._reward_terms(diagnostics)["reach"] > 0.8) == (color == "red")
+            assert (env.rewards(env, diagnostics)["reach"] > 0.8) == (color == "red")
             if color == "red":
                 # 蓝块遮住红块，即使方向完全正确也不能晋级。
                 data.joint("cube_blue_joint").qpos[:3] = (target + data.cam_xpos[env._camera]) / 2
                 mujoco.mj_forward(env.model, data)
-                assert env._reward_terms(env._diagnostics())["reach"] == 0
+                assert env.rewards(env, env._diagnostics())["reach"] == 0
     for left, right in zip(frames[0][1:], frames[1][1:], strict=True):
         np.testing.assert_array_equal(left, right)
     np.testing.assert_array_equal(frames[0][0]["agent_pos"], frames[1][0]["agent_pos"])
@@ -316,46 +337,42 @@ def test_reach_needs_visible_requested_color_and_pointing():
 
 
 def test_color_curriculum_and_subtask_rewards():
-    from walkbaby.train import SUBTASKS
-    from walkbaby.train import Curriculum
-    from walkbaby.train import Stage
-
-    curriculum = Curriculum(12, "grasp", None)
-    rewards = pick_cube.REWARD_WEIGHTS.copy()
+    curriculum = pick_cube.Curriculum(12, "grasp", None)
+    rewards = {k: v for t in pick_cube.TASKS for k, v in t.REWARD_WEIGHTS.items()}
     for color in scene.COLORS:
-        stage = Stage()
-        curriculum.update(stage, color, rewards, False)
-        assert stage.name == "reach"  # 四种颜色都已命中，但还没有练满 6 步。
-    curriculum.update(stage, "red", rewards, False)
-    curriculum.update(stage, "red", dict(rewards, reach=0), False)
-    assert stage.name == curriculum.phase.name == "reach"
-    curriculum.update(stage, "red", rewards, False)
-    assert stage.name == curriculum.phase.name == "grasp"
+        curriculum.reset_episode()
+        curriculum.advance(color, rewards, False)
+        assert curriculum.active.name == "reach"  # 四种颜色都已命中，但还没有练满 6 步。
+    curriculum.advance("red", rewards, False)
+    curriculum.advance("red", dict(rewards, reach=0), False)
+    assert curriculum.active.name == curriculum.phase.name == "reach"
+    curriculum.advance("red", rewards, False)
+    assert curriculum.active.name == curriculum.phase.name == "grasp"
     for color in scene.COLORS:
-        stage = Stage()
-        curriculum.update(stage, color, dict(rewards, reach=0), False)
-        assert stage.name == "reach"
-        curriculum.update(stage, color, rewards, False)
-        curriculum.update(stage, color, rewards, False)
-        assert stage.name == "grasp"
+        curriculum.reset_episode()
+        curriculum.advance(color, dict(rewards, reach=0), False)
+        assert curriculum.active.name == "reach"
+        curriculum.advance(color, rewards, False)
+        curriculum.advance(color, rewards, False)
+        assert curriculum.active.name == "grasp"
     assert curriculum.phase.name == "grasp"
 
-    curriculum = Curriculum(8, "release", "red")
-    stage = Stage()
+    curriculum = pick_cube.Curriculum(8, "release", "red")
+    curriculum.reset_episode()
     for phase in ("reach", "grasp", "carry", "release"):
-        assert curriculum.phase.name == stage.name == phase
-        curriculum.update(stage, "red", rewards, False)
-        assert stage.name == phase
-        curriculum.update(stage, "red", rewards, False)
-    for spec in SUBTASKS.values():
-        assert spec["done"][0] in spec["reward"]
-    assert set(SUBTASKS["reach"]["reward"]) == {"search", "reach"}
-    assert "approach" in SUBTASKS["grasp"]["reward"]
-    assert "grasp" not in SUBTASKS["release"]["reward"]
+        assert curriculum.phase.name == curriculum.active.name == phase
+        curriculum.advance("red", rewards, False)
+        assert curriculum.active.name == phase
+        curriculum.advance("red", rewards, False)
+    for task in pick_cube.TASKS:
+        assert task.goal[0] in task.REWARD_WEIGHTS
+    assert set(pick_cube.ReachTask.REWARD_WEIGHTS) == {"search", "reach"}
+    assert "approach" in pick_cube.GraspTask.REWARD_WEIGHTS
+    assert "grasp" not in pick_cube.ReleaseTask.REWARD_WEIGHTS
 
 
 def test_distractors_are_not_targets():
-    with pick_cube.PickCubeEnv(pick_cube.PickCubeConfig(target_color="blue"), render=False) as env:
+    with pick_cube.ReachTask(pick_cube.PickCubeConfig(target_color="blue"), render=False) as env:
         for _ in range(10):
             env.randomize_scene()
             env.reset()
@@ -372,11 +389,41 @@ def test_distractors_are_not_targets():
 
 
 def test_carry_requires_clearance_and_alignment(monkeypatch):
-    with pick_cube.PickCubeEnv(render=False) as env:
+    with pick_cube.CarryTask(render=False) as env:
         monkeypatch.setattr(env, "_pinched", lambda: True)
         cube = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
         height = scene.trash_top(env.model) + env._cube.size / 2
         for offset, dz, ready in ((0, -0.005, False), (scene.trash_width(env.model) / 2, 0.005, False), (0, 0.005, True)):
             cube[:] = env.data.xpos[env._trash_body] + [offset, 0, height + dz]
             mujoco.mj_forward(env.model, env.data)
-            assert (env._reward_terms(env._diagnostics())["place"] > 0.5) == ready
+            assert (env.rewards(env, env._diagnostics())["place"] > 0.5) == ready
+
+
+def test_training_task_scores_before_switch_and_preserves_phase_on_reset(monkeypatch):
+    """旧指令拿到本步奖励，新指令只作用于下一步。复位不清掉训练进度。"""
+    import gymnasium as gym
+
+    config = pick_cube.PickCubeConfig(target_color="blue")
+    curriculum = pick_cube.Curriculum(steps=4, through="release", target_color="blue")
+    with gym.make(pick_cube.GYM_ID, config=config, curriculum=curriculum, render=False) as env:
+        task = env.unwrapped
+        env.reset()
+        assert task.instruction == "reach_blue"
+        # 固定视觉测量，实际走 Gym 步进、阶段计分和切换路径。
+        monkeypatch.setattr(pick_cube.GraspTask, "initial", lambda self: pytest.fail("切换任务不能重置场景"))
+        measured = task._diagnostics()
+        measured.update(target_visible=1.0, aim_error=0.0, pinch_distance=0.0, skew=0.0)
+        monkeypatch.setattr(task, "_diagnostics", lambda: measured)
+        _, reward, terminated, truncated, info = env.step(np.zeros(task.action_dim))
+        assert not terminated and not truncated
+        assert info["stage"] == info["training_stage"] == "reach"
+        assert info["phase_changed"] and task.instruction == "grasp_blue"
+        assert reward == pytest.approx(sum(info["rewards"].values()))
+        assert "approach" not in info["rewards"]
+        _, reward, _, _, info = env.step(np.zeros(task.action_dim))
+        assert info["stage"] == "grasp"
+        assert reward == pytest.approx(sum(info["rewards"].values()))
+        assert "reach" not in info["rewards"] and info["rewards"]["approach"] > 0
+        env.reset()
+        assert task.instruction == "reach_blue"
+        assert task.curriculum.phase.name == "grasp"
