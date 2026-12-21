@@ -16,8 +16,7 @@ import numpy as np
 
 from walkbaby.scene.so101 import ARM_BODY
 
-SCENE_XML: Path = Path(__file__).parent / "pick_cube.xml"
-"""场景本身。MuJoCo 可以单独加载它。"""
+SCENE_XML: Path = Path(__file__).parent / "pick_cube.xml"  # 场景本身。MuJoCo 可以单独加载它。
 
 CUBE_BODY = "cube"
 CUBE_GEOM = "cube_geom"
@@ -29,8 +28,10 @@ GROUND_PREFIX = "ground_"
 
 COLLISION_SENSOR_PREFIX = "collision_contact"
 
-RENDER_GROUP_HIDDEN = 3
-"""碰撞 geom 所在的 group。相机永远不画它。"""
+RGBA = tuple[float, float, float, float]
+"""颜色：红、绿、蓝、透明度。"""
+
+RENDER_GROUP_HIDDEN = 3  # 碰撞 geom 所在的 group。相机永远不画它。
 
 STYLES: tuple[str, ...] = (
     "concrete",
@@ -69,7 +70,7 @@ class TrashSpec:
 
     position: tuple[float, float] = (0.19, 0.07)
     inner: float | None = None
-    color: tuple[float, float, float, float] = (0.48, 0.33, 0.19, 1.0)
+    color: RGBA = (0.48, 0.33, 0.19, 1.0)
     """编织壁的颜色。它故意保持低调，这样立方体无论什么颜色都跳得出来。"""
 
 
@@ -93,22 +94,14 @@ def id_of(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:
 ##
 
 
-def shift_hue(
-    color: tuple[float, float, float, float], degrees: float
-) -> tuple[float, float, float, float]:
+def shift_hue(color: RGBA, degrees: float) -> RGBA:
     """旋转一个颜色的色相，饱和度和明度保持不变。"""
     hue, saturation, value = colorsys.rgb_to_hsv(*color[:3])
     red, green, blue = colorsys.hsv_to_rgb((hue + degrees / 360.0) % 1.0, saturation, value)
     return (red, green, blue, color[3])
 
 
-def draw_scene(
-    model: mujoco.MjModel,
-    cube: CubeSpec,
-    trash: TrashSpec,
-    style: str,
-    robot_color: tuple[float, float, float, float] | None,
-) -> None:
+def draw_scene(model: mujoco.MjModel, cube: CubeSpec, trash: TrashSpec, style: str, robot_color: RGBA | None) -> None:
     """把一整个场景写进编译好的模型。
 
     立方体、垃圾桶、地面和机械臂，全是绝对值。换个垃圾桶宽度就是场景文件里那个的
@@ -126,9 +119,7 @@ def draw_scene(
     width = trash_width(model)
     scale = (trash.inner / width) if trash.inner is not None else 1.0
     for geom in range(model.ngeom):
-        if not (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").startswith(
-            f"{TRASH_BODY}_"
-        ):
+        if not (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or "").startswith(f"{TRASH_BODY}_"):
             continue
         model.geom_size[geom][:2] *= scale
         model.geom_pos[geom][:2] *= scale
@@ -215,9 +206,7 @@ def trash_top(model: mujoco.MjModel) -> float:
 class CameraRenderer:
     """一个固定相机，画的是场景的实时状态。"""
 
-    def __init__(
-        self, model: mujoco.MjModel, data: mujoco.MjData, camera: str, height: int, width: int
-    ):
+    def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, camera: str, height: int, width: int):
         self.data = data
         self.renderer = mujoco.Renderer(model, height=height, width=width)
         self.camera = camera

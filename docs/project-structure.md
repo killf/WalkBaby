@@ -162,8 +162,8 @@ One thread links entry point, data and result:
 1. `uv sync --extra cuda --extra lerobot` creates the environment.
 2. `uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q` passes the smoke test.
 3. `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu` smoke-tests shapes, NaN and reward signs locally.
-4. `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl --dr` trains; metrics land in `logs/rl/progress.csv`, the policy next to it.
-5. `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl --episodes 10` replays the trained policy and counts how many stages it finishes.
+4. `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl` trains; metrics land in `logs/rl/progress.csv`, the policy next to it.
+5. `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl` replays the trained policy and counts how many stages it finishes.
 6. Cluster training on a GPU node through the container image: copy `k8s.example.yaml` to the untracked `k8s.yaml`, edit namespace, image and scheduling, then `kubectl apply -f k8s.yaml`.
 
 ## 7. Open items

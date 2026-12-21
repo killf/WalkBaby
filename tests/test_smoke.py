@@ -44,9 +44,7 @@ def test_the_scene_and_the_task_run():
         # 策略拿到的标量奖励 = 这个阶段的正项 + 全部惩罚项。
         _, _, _, _, info = env.step(np.ones(env.action_dim))
         paid = pick_cube.subtask_reward(info["rewards"], ("reach",))
-        assert paid == pytest.approx(
-            info["rewards"]["reach"] + sum(info["rewards"][p] for p in PENALTIES)
-        )
+        assert paid == pytest.approx(info["rewards"]["reach"] + sum(info["rewards"][p] for p in PENALTIES))
         assert paid < info["rewards"]["reach"], "惩罚项没有进到目标里"
 
         # 目标限速：照抄 LeRobot 驱动的规则，真机才跟得上，策略也才学得起来。
@@ -150,15 +148,9 @@ def test_the_actor_cannot_see_the_cube():
         policy = build_policy(shape, env.action_dim, "cpu").eval()
         moved = {**state, PRIVILEGED: torch.ones(1, env.critic_state_dim)}
 
-        assert torch.allclose(policy.encoder_actor(state), policy.encoder_actor(moved)), (
-            "actor 的编码器看到了立方体的位置"
-        )
-        policy.encoder_critic = PrivilegedCriticEncoder(
-            policy.encoder_actor, privileged_dim=env.critic_state_dim, latent_dim=256
-        )
-        assert not torch.allclose(policy.encoder_critic(state), policy.encoder_critic(moved)), (
-            "critic 的编码器没看到立方体的位置"
-        )
+        assert torch.allclose(policy.encoder_actor(state), policy.encoder_actor(moved)), "actor 的编码器看到了立方体的位置"
+        policy.encoder_critic = PrivilegedCriticEncoder(policy.encoder_actor, privileged_dim=env.critic_state_dim, latent_dim=256)
+        assert not torch.allclose(policy.encoder_critic(state), policy.encoder_critic(moved)), "critic 的编码器没看到立方体的位置"
     finally:
         env.close()
 
@@ -174,14 +166,7 @@ def test_the_training_stack_runs(tmp_path):
     from walkbaby.train import TaskEncoder
     from walkbaby.train import train
 
-    train(
-        steps=20,
-        device="cpu",
-        encoder=TaskEncoder(),
-        batch_size=8,
-        out=tmp_path / "policy",
-        log=tmp_path / "progress.csv",
-    )
+    train(steps=20, device="cpu", encoder=TaskEncoder(), out=tmp_path, seed=0)
     rows = (tmp_path / "progress.csv").read_text().splitlines()
     header = rows[0].split(",")
     assert header[:2] == ["step", "stage"]

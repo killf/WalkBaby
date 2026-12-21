@@ -190,8 +190,8 @@ the same scenes and the same initial weights, the only difference being
 whether the critic sees the cube: over 12 000 steps the reach distance was
 79.3 mm with it and 82.4 mm without, and the two curves run together. It is on
 by default because the task design asks for it and it costs nothing — not
-because it was measured to help. `--no-privileged-critic` turns it off; use
-`--seed` and several seeds before believing either number.
+because it was measured to help. `PRIVILEGED_CRITIC` in `train.py` turns it off;
+use `--seed` and several seeds before believing either number.
 
 **[confirmed]** The end-effector pose in `agent_pos` is the pinch point's world
 position (3) and the jaw closing direction (3). It is proprioception — it says
@@ -373,9 +373,9 @@ The cube pose is randomised from the first step (±30 mm in x and y, ±0.1 rad y
 | Cube | Position, orientation | x 130–220 mm, y −160–−30 mm, ±0.1 rad yaw | Implemented, every scene drawn (`CUBE_POSITION_RANGE`, `CUBE_YAW_RANGE`). The yaw is small because the grip only holds within ~25° of a face normal (§3.3) |
 | Cube | Colour | The whole hue circle | Implemented, every scene drawn (`CUBE_HUE_RANGE`) |
 | Trash can | Position | x 150–230 mm, y 50–150 mm | Implemented, every scene drawn (`TRASH_POSITION_RANGE`) |
-| Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size`; only with `--dr` |
-| Trash can | Size, colour | ±5 mm, ±10° hue | Implemented, `RandomizationConfig.trash_size` / `trash_hue`; only with `--dr` |
-| Ground | Style | One of ten | Implemented, `RandomizationConfig.ground_style`; only with `--dr` |
+| Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size` |
+| Trash can | Size, colour | ±5 mm, ±10° hue | Implemented, `RandomizationConfig.trash_size` / `trash_hue` |
+| Ground | Style | One of ten | Implemented, `RandomizationConfig.ground_style` |
 | Robot | Colour | ±10° hue | Implemented, `RandomizationConfig.robot_hue`; only fires when `PickCubeConfig.robot_color` is set |
 | Cube | Mass | ±20% | Designed, not implemented |
 | Fingertip | Sliding friction | 0.3 – 1.5 | Implemented |
@@ -410,10 +410,10 @@ and `train.py` declares that id as an `EnvConfig` of type `walkbaby`.
 commanding anything, so the arm holds its pose: that is what the viewer steps
 through, since it has no policy to draw an action from.
 
-A run opts in with `train --dr`, which applies `DOMAIN_RANDOMIZATION`. Without it
-every `RandomizationConfig` range stays `None`, so only the cube poses and the
-fingertip friction change from one scene to the next; the curriculum of §8
-widens the randomization at S5.
+The randomization is always on: `RandomizationConfig` holds the ranges and the
+environment applies them to every scene it draws — the cube's size and hue, the
+bin's size and hue, the ground's style, the robot's colour, the cube's pose and
+the fingertip friction. The curriculum of §8 widens the randomization at S5.
 
 ### 9.1 The surfaces are photographs
 

@@ -1,23 +1,4 @@
-# syntax=docker/dockerfile:1.7
-#
-# WalkBaby training image: MuJoCo + LeRobot's RL stack on a single NVIDIA GPU.
-#
-# Build (from the repo root):
-#   docker build -t walkbaby:latest .
-#
-# Run training on the host (single A10 or any CUDA GPU):
-#   docker run --rm --gpus '"device=0"' \
-#     -v "$PWD/logs:/app/logs" \
-#     walkbaby:latest python -m walkbaby.train train \
-#       --out /app/logs/rl --dr
-#
-# Host requirements:
-#   - NVIDIA driver >= 525 (CUDA 12.x); 570+ recommended.
-#   - nvidia-container-toolkit so `--gpus all` can see the card.
-#   - The CUDA runtime ships in the pip wheels (torch cu128), not in the base
-#     image; the host driver provides the kernel side.
-
-FROM nvidia/cuda:12.9.1-base-ubuntu24.04 AS base
+FROM nvidia/cuda:12.9.1-base-ubuntu24.04
 
 LABEL org.opencontainers.image.title="walkbaby" \
       org.opencontainers.image.description="RL training environments for LeKiwi / SO-ARM on MuJoCo and PyTorch" \
@@ -25,9 +6,6 @@ LABEL org.opencontainers.image.title="walkbaby" \
 
 # MUJOCO_GL/MUJOCO_EGL_DEVICE_ID: offscreen rendering on the NVIDIA GPU, never a
 # window. NVIDIA_*: which host GPU to expose and which driver libs to mount.
-# UV_*: managed CPython in a world-readable location (the runtime user is
-# unprivileged), project venv inside the image, copy instead of hardlink, and a
-# cache directory the runtime user owns.
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -35,30 +13,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MUJOCO_GL=egl \
     MUJOCO_EGL_DEVICE_ID=0 \
     NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
-    UV_PYTHON=3.12 \
-    UV_PYTHON_DOWNLOADS=automatic \
-    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
-    UV_PROJECT_ENVIRONMENT=/app/.venv \
-    UV_LINK_MODE=copy \
-    UV_COMPILE_BYTECODE=1 \
-    UV_CACHE_DIR=/home/walkbaby/.cache/uv
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
 # System packages:
+#   - python3: the interpreter (3.12 on Ubuntu 24.04, the range pyproject asks
+#     for) and python3-venv for the virtualenv it lives in.
 #   - libegl1/libgl1: EGL + OpenGL for MuJoCo offscreen render.
 #   - libglib2.0-0t64: GLib, needed by the GL/EGL stack on Ubuntu 24.04.
 #   - libosmesa6: software-GL fallback (MUJOCO_GL=osmesa) when EGL is absent.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
+        python3 \
+        python3-venv \
         libegl1 \
         libgl1 \
         libglib2.0-0t64 \
         libosmesa6 \
     && rm -rf /var/lib/apt/lists/*
-
-# uv drives the environment: dependency resolution, venv, and `uv run`.
-COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /uvx /bin/
 
 WORKDIR /app
 
@@ -70,22 +41,22 @@ RUN userdel --remove ubuntu \
     && useradd --create-home --uid 1000 --shell /bin/bash walkbaby \
     && chown walkbaby:walkbaby /app
 
-# Dependency layer: resolved from the committed uv.lock, cached separately from
-# the source so code changes do not re-download the CUDA wheels.
-COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-install-project --no-dev --extra cuda --extra lerobot
+# The venv is the system Python's own: no second Python is downloaded.
+ENV VIRTUAL_ENV=/app/.venv \
+    PATH=/app/.venv/bin:$PATH
 
-# Application layer.
+# torch and torchvision come from the cu128 index; the rest from PyPI. The
+# project itself is installed too, so `python -m walkbaby.train` works from
+# anywhere in the image.
+COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
-COPY README.md LICENSE ./
-RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-dev --extra cuda --extra lerobot
+RUN python3 -m venv /app/.venv \
+    && pip install --upgrade pip \
+    && pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision \
+    && pip install ".[cuda,lerobot]"
 
 USER walkbaby
 ENV HOME=/home/walkbaby
 
-# `uv run --frozen --no-sync` uses the venv baked into the image and never
-# touches the network or the lockfile at run time.
-ENTRYPOINT ["uv", "run", "--frozen", "--no-sync"]
-CMD ["python", "-m", "walkbaby.train", "--help"]
+ENTRYPOINT ["python", "-m", "walkbaby.train"]
+CMD ["--help"]

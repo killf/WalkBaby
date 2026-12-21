@@ -19,14 +19,7 @@ import numpy as np
 ##
 
 GRIPPER_JOINT = "gripper"
-ALL_JOINTS: tuple[str, ...] = (
-    "shoulder_pan",
-    "shoulder_lift",
-    "elbow_flex",
-    "wrist_flex",
-    "wrist_roll",
-    GRIPPER_JOINT,
-)
+ALL_JOINTS: tuple[str, ...] = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", GRIPPER_JOINT)
 
 # 夹持点：两片钳口垫中间，立方体该待的地方。够取和抓取都以它为准。
 PINCH_SITE = "pinch_point"
@@ -64,12 +57,8 @@ HOME_JOINT_POS: dict[str, float] = {
 
 def ids(model: mujoco.MjModel) -> dict[str, np.ndarray]:
     """机械臂在模型里的各个地址，每一个都是按名字找到的。"""
-    joints = np.array(
-        [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name) for name in ALL_JOINTS]
-    )
-    actuators = np.array(
-        [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name) for name in ALL_JOINTS]
-    )
+    joints = np.array([mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name) for name in ALL_JOINTS])
+    actuators = np.array([mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name) for name in ALL_JOINTS])
     assert (joints >= 0).all() and (actuators >= 0).all(), "场景里没有这条机械臂"
     return {
         "joints": joints,

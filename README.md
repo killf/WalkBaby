@@ -27,14 +27,13 @@ src/walkbaby/
 uv sync --extra cuda --extra lerobot
 uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q
 MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu
-uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl --dr
-uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl --episodes 10
+uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl
+uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl
 ```
 
-`--dr` opts into the extra randomization ranges: cube and bin size, ground style,
-robot and bin colour. The cube's position, yaw and colour, and the bin's position,
-are redrawn for every scene either way — that is the task, not domain
-randomization.
+The domain randomization is always on: the cube's pose, size and hue, the bin's
+pose, size and hue, the ground's style and the robot's colour are redrawn for
+every scene.
 
 Conventions, invariants and how to read a run: [AGENTS.md](AGENTS.md).
 Task design: [docs/task-design/pick-cube.md](docs/task-design/pick-cube.md).

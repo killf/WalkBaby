@@ -54,15 +54,19 @@ The accelerator is an **extra**, because torch is published per hardware stack a
 | Aspect | Setting | Reason |
 | --- | --- | --- |
 | Base image | `nvidia/cuda:12.9.1-base-ubuntu24.04` | The CUDA runtime ships in the pip wheels; the base only needs the driver-side libraries |
-| Package manager | `uv` 0.12.10 as a static binary | Matches the local toolchain; `uv sync --frozen --extra cuda` reproduces the lock exactly |
-| Python | `UV_PYTHON=3.12` | Same range as `requires-python` |
-| Environment | `UV_PROJECT_ENVIRONMENT=/app/.venv` | Predictable path for the entrypoint |
+| Python | The base image's own `python3` (3.12) | Same range as `requires-python`; no second Python is downloaded |
+| Environment | A virtualenv at `/app/.venv`, on `PATH` | The system Python is externally managed, so pip needs a venv to install into |
+| Dependencies | `pip install` — torch and torchvision from the cu128 index, the rest from PyPI | The same wheels `uv sync --extra cuda` installs locally |
 | Rendering | `MUJOCO_GL=egl`, `MUJOCO_EGL_DEVICE_ID=0` | Headless GPU rendering for the wrist camera |
 | GPU access | `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics` | Needed for EGL |
-| Layers | BuildKit cache mount for `uv`, dependencies synced before the source is copied | Source edits do not invalidate the dependency layer |
 | User | Non-root, uid 1000 | Matches the volume permissions on cluster nodes |
-| Entrypoint | `uv run --frozen --no-sync` | Never re-resolves dependencies at run time |
-| Command | `python -m walkbaby.train --help` | A cheap health check that the training module loads |
+| Entrypoint | `python -m walkbaby.train` | The image's job is to run the trainer; the arguments follow |
+| Command | `--help` | A cheap health check that the training module loads |
+
+The image no longer resolves through `uv.lock`: pip reads `pyproject.toml` at build
+time, so the image pins no versions beyond the ranges in it. The cluster runs
+whatever the image was built from, so the image is the unit of reproducibility —
+build it once and push it.
 
 **Unverified**: the image has not been built or run since the migration away from the previous training stack.
 
@@ -80,7 +84,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 
 | Item | Value | Reason |
 | --- | --- | --- |
-| Args | `python -m walkbaby.train train --out /app/logs/rl --dr` | The commands of §5 |
+| Args | `train --out /app/logs/rl` | The commands of §5; the image's entrypoint already is `python -m walkbaby.train` |
 | GPU | `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values |
 | Resources | 4 CPU / 8Gi / 20Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
 | Logs | A `walkbaby-logs` PVC mounted at `/app/logs` | Checkpoints and `progress.csv` survive the pod |
@@ -97,8 +101,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 | `uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q` | The smoke test: the scene, the task, the policy, the log |
 | `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu` | Smoke test: shapes, NaN, reward terms computable |
 | `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl` | Full training: one policy through all four stages |
-| `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl --dr` | Same, with the domain randomization of [Task Design §9](../task-design/pick-cube.md) switched on |
-| `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl --episodes 10` | Replay the trained policy and count how many stages it finishes |
+| `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl` | Replay the trained policy and count how many stages it finishes |
 
 `uv run` re-syncs the environment, so it has to repeat the extra: without it the accelerator build is uninstalled and replaced by a CPU-only torch.
 

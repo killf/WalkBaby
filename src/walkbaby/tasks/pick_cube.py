@@ -24,6 +24,7 @@ import mujoco
 import numpy as np
 
 from walkbaby import scene
+from walkbaby.scene import RGBA
 from walkbaby.scene import CubeSpec
 from walkbaby.scene import TrashSpec
 from walkbaby.scene import so101
@@ -32,87 +33,52 @@ from walkbaby.scene import so101
 # 调好的常量。
 ##
 
-DECIMATION = 8
-"""(1/240) 秒 x 8 = 1/30 秒一个策略步：正好 30 Hz。"""
+DECIMATION = 8  # (1/240) 秒 x 8 = 1/30 秒一个策略步：正好 30 Hz。
 
 EPISODE_LENGTH_S = 10.0
 
-REACH_CURRICULUM: tuple[tuple[float, float, float], ...] = (
-    (0.00, 0.10, 1.00),
-    (0.50, 0.07, 0.70),
-    (0.80, 0.05, 0.45),
-)
+REACH_CURRICULUM: tuple[tuple[float, float, float], ...] = ((0.00, 0.10, 1.00), (0.50, 0.07, 0.70), (0.80, 0.05, 0.45))
 """``(训练进度比例, 距离尺度, 角度尺度)``。
 
-够取有两个核：夹持点到立方体距离上的核，和钳口方向与棱面法线夹角上的核。两个都要
-收紧到真正夹得住的精度，但一开始就那么紧的话，策略在离立方体还有十几厘米的地方就
-一分也拿不到，没法开始学。所以先宽后紧。
-
-收紧的幅度要小到「不把正在学的信号掐断」：实测在 3000 步（25%）从 10 cm 一下收到
-5 cm，策略当时还在 13 cm 外，reach 立刻从 0.07 掉到 0.0001，等于把刚学会的东西
-罚没了。现在先在 0.10 / 1.00 上待够半个训练，收到 0.07 / 0.70，最后收到 0.05 / 0.45。
-
-进度是比例而不是步数，所以跑多长都能走完这条曲线。
+够取有两个核：距离上的核，和钳口方向与棱面法线夹角上的核。两个都要收紧到真正夹得住
+的精度，但一开始就那么紧，策略在离立方体十几厘米的地方就一分也拿不到。所以先宽后紧，
+而且收紧要慢：实测在 3000 步（25%）从 10 cm 一下收到 5 cm，策略当时还在 13 cm 外，
+reach 立刻从 0.07 掉到 0.0001，等于把刚学会的东西罚没了。
 """
 
-LIFT_HEIGHT = 0.03
-"""立方体抬离地面多少就算抬满了，单位米。"""
+LIFT_HEIGHT = 0.03  # 立方体抬离地面多少就算抬满了，单位米。
 
 PLACE_STD = 0.08
-JOINT_VEL_LIMIT = 2.0
-"""关节速度惩罚的铰链阈值，单位 rad/s。"""
+JOINT_VEL_LIMIT = 2.0  # 关节速度惩罚的铰链阈值，单位 rad/s。
 
 MAX_RELATIVE_TARGET = 0.05
 """一个控制步里，关节目标离实测位置最多能走多远，单位弧度。
 
-LeRobot 的 so_follower 每发一步命令，都把目标限速在离实测位置 ``max_relative_target``
-之内（``ensure_safe_goal_position``）。真机这样，训练环境就得这样，否则训出来的策略
-在真机上第一步就失配。
+LeRobot 的 so_follower 每发一步命令都把目标限速在离实测位置 ``max_relative_target``
+之内（``ensure_safe_goal_position``），真机这样，训练环境就得这样。部署侧的驱动必须
+设成同一个值（驱动用角度：2.86 度）。
 
-这条限速还是 SAC 能起步的前提。动作是归一化的，``±1`` 是关节的整段行程；SAC 刚初始化
-时探索噪声的标准差是 1.0，于是 ``|a|`` 的均值就有 0.6，相邻两步的动作变化 0.75——换算
-成目标角就是每 1/30 秒甩掉大半段行程，机械臂只能满速乱挥，状态转移全是噪声，策略
-根本无从学起。限速之后，噪声再大也只挪动 0.05 rad，机械臂的动作就连续了。
+限速还是 SAC 能起步的前提：没有它，动作噪声每 1/30 秒就能把目标甩掉大半段行程，机械
+臂只能满速乱挥，状态转移全是噪声。0.05 rad 是伺服能力的 30%，伺服跟得上。
+"""
 
-0.05 rad 是伺服能力的 30%：STS3215 的速度上限约 5.1 rad/s，一个控制步是 0.17 rad，
-伺服跟得上目标。部署侧的驱动必须设成同一个值（驱动用角度：``max_relative_target =
-2.86`` 度）。"""
+CONTACT_FORCE_LIMIT = 10.0  # 结束回合所需的夹爪压地力，单位牛顿。
 
-CONTACT_FORCE_LIMIT = 10.0
-"""结束回合所需的夹爪压地力，单位牛顿。"""
-
-FLOOR_HEIGHT = -0.05
-"""立方体掉到地面以下多少就算掉落。"""
+FLOOR_HEIGHT = -0.05  # 立方体掉到地面以下多少就算掉落。
 
 JOINT_POS_NOISE = 0.01
-JOINT_VEL_NOISE = 1.5
-"""actor 本体感受上的均匀观测噪声，单位分别是弧度和弧度/秒。"""
+JOINT_VEL_NOISE = 1.5  # actor 本体感受上的均匀观测噪声，单位分别是弧度和弧度/秒。
 
-CUBE_HUE_RANGE = (0.0, 360.0)
-"""立方体的色相取自整个圆周，策略没法只靠一种颜色。"""
+CUBE_HUE_RANGE = (0.0, 360.0)  # 立方体的色相取自整个圆周，策略没法只靠一种颜色。
 
-CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))
-"""抽取立方体中心的方框，单位米，世界坐标系（机械臂底座就坐在世界原点上，所以两
-个坐标系的数值相同）。每个角落在夹持高度都够得着。"""
+CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))  # 抽取立方体中心的方框，单位米，世界系。
 
-CUBE_YAW_RANGE = (-0.1, 0.1)
-"""抽取立方体朝向的范围，单位弧度。
+CUBE_YAW_RANGE = (-0.1, 0.1)  # ±0.1 rad。钳口方向要落在棱面法线的 25 度以内才夹得住。
 
-夹持对朝向很敏感：钳口方向要落在立方体某个棱面法线的 25 度以内才稳得住，30 度起
-基本夹不住（实测 25 度以内 3/3 成功、30 度起 8/9 失败，见 docs/task-design/
-pick-cube.md 第 3.3 节）。所以这里只留 ±0.1 rad，也就是 ±6 度，余量很足。"""
+TRASH_POSITION_RANGE = ((0.15, 0.23), (0.05, 0.15))  # 垃圾桶在立方体的 +y 一侧，两者不重叠。
 
-TRASH_POSITION_RANGE = ((0.15, 0.23), (0.05, 0.15))
-"""抽取垃圾桶中心的方框。它的 y 区间整个落在立方体的 +y 一侧，也就是离机械臂更远的
-那边，两者不会互相生成在对方身上。"""
-
-JOINT_VEL_CURRICULUM: tuple[tuple[int, float], ...] = (
-    (0, 0.01),
-    (25_000, 0.1),
-    (50_000, 1.0),
-)
-"""``(环境步数, 权重)`` 阶段表。平滑惩罚在技能学会之后才逐步加大，
-所以边界按一次默认的 10 万步运行来定。"""
+JOINT_VEL_CURRICULUM: tuple[tuple[int, float], ...] = ((0, 0.01), (25_000, 0.1), (50_000, 1.0))
+"""``(环境步数, 权重)`` 阶段表：平滑惩罚在技能学会之后才逐步加大。"""
 
 REWARD_WEIGHTS: dict[str, float] = {
     "reach": 1.0,
@@ -126,14 +92,11 @@ REWARD_WEIGHTS: dict[str, float] = {
 }
 """每个权重都是正的，惩罚项本身返回 <= 0。"""
 
-REWARD_TERMS = ("reach", "grasp", "lift", "place", "success")
-"""子任务可以计分的正奖励项。"""
+REWARD_TERMS = ("reach", "grasp", "lift", "place", "success")  # 子任务可以计分的正奖励项。
 
-PENALTY_TERMS = ("action_rate", "joint_pos_limits", "joint_vel_hinge")
-"""惩罚项：目标里永远带着，项本身返回 <= 0。"""
+PENALTY_TERMS = ("action_rate", "joint_pos_limits", "joint_vel_hinge")  # 惩罚项：目标里永远带着，项本身返回 <= 0。
 
-CAUSES = ("success", "cube_dropped", "ee_workspace_collision", "nan")
-"""回合结束的原因，也就是 ``info["causes"]`` 的键。"""
+CAUSES = ("success", "cube_dropped", "ee_workspace_collision", "nan")  # ``info["causes"]`` 的键。
 
 assert set(REWARD_TERMS) | set(PENALTY_TERMS) == set(REWARD_WEIGHTS)
 """每一项要么是奖励，要么是惩罚，没有第三种。"""
@@ -147,33 +110,22 @@ def subtask_reward(rewards: dict[str, float], terms: tuple[str, ...]) -> float:
     return sum(rewards[name] for name in terms) + sum(rewards[name] for name in PENALTY_TERMS)
 
 
-FINGERTIP_FRICTION_RANGES = {
-    0: ("uniform", 0.3, 1.5),
-    1: ("log_uniform", 1e-4, 2e-2),
-    2: ("log_uniform", 1e-5, 5e-3),
-}
+FINGERTIP_FRICTION_RANGES = {0: ("uniform", 0.3, 1.5), 1: ("log_uniform", 1e-4, 2e-2), 2: ("log_uniform", 1e-5, 5e-3)}
 """指尖 geom 的滑动、旋转和滚动摩擦。"""
 
 
-@dataclass
+@dataclass(frozen=True)
 class RandomizationConfig:
-    """场景最多能漂多远。某个区间是 ``None``，意思是这一项不动。"""
+    """场景最多能漂多远。域随机化一直开着，这里是各项的范围。
 
-    cube_size: tuple[float, float] | None = None
-    trash_size: tuple[float, float] | None = None
-    trash_hue: tuple[float, float] | None = None
-    ground_style: tuple[str, ...] | None = None
-    robot_hue: tuple[float, float] | None = None
+    范围取自 docs/task-design/pick-cube.md 第 9 节。
+    """
 
-
-DOMAIN_RANDOMIZATION = RandomizationConfig(
-    cube_size=(0.0299, 0.0301),
-    trash_size=(0.085, 0.095),
-    trash_hue=(-10.0, 10.0),
-    ground_style=scene.STYLES,
-    robot_hue=(-10.0, 10.0),
-)
-"""docs/task-design/pick-cube.md 第 9 节的域随机化。"""
+    cube_size: tuple[float, float] = (0.0299, 0.0301)
+    trash_size: tuple[float, float] = (0.085, 0.095)
+    trash_hue: tuple[float, float] = (-10.0, 10.0)
+    ground_style: tuple[str, ...] = scene.STYLES
+    robot_hue: tuple[float, float] = (-10.0, 10.0)
 
 
 @dataclass(frozen=True)
@@ -182,11 +134,8 @@ class PickCubeConfig:
 
     cube: CubeSpec = field(default_factory=CubeSpec)
     trash: TrashSpec = field(default_factory=TrashSpec)
-    ground_style: str = "wood"
-    robot_color: tuple[float, float, float, float] | None = (0.8, 0.8, 0.8, 1.0)
-    image_size: tuple[int, int] = (128, 96)
-    """腕部相机的画面：高 128 像素，宽 96 像素。"""
-    randomization: RandomizationConfig = field(default_factory=RandomizationConfig)
+    robot_color: RGBA | None = (0.8, 0.8, 0.8, 1.0)
+    image_size: tuple[int, int] = (128, 96)  # 腕部相机的画面：高 128 像素，宽 96 像素。
 
 
 class PickCubeEnv(gym.Env):
@@ -198,30 +147,15 @@ class PickCubeEnv(gym.Env):
 
     metadata = {"render_fps": 30, "render_modes": []}
 
-    def __init__(
-        self,
-        config: PickCubeConfig | None = None,
-        *,
-        seed: int = 0,
-        render: bool = True,
-        play: bool = False,
-        render_mode: str | None = None,
-    ):
+    def __init__(self, config: PickCubeConfig | None = None, *, seed: int = 0, render: bool = True, play: bool = False):
         self.config = config if config is not None else PickCubeConfig()
         self.play = play
         self.rng = np.random.default_rng(seed)
-        self.render_mode = render_mode
 
         self.model = scene.build_model()
         self.data = mujoco.MjData(self.model)
-        self.renderer = (
-            scene.CameraRenderer(self.model, self.data, so101.WRIST_CAMERA, *self.config.image_size)
-            if render
-            else None
-        )
-        self.max_episode_steps = (
-            1 << 30 if play else round(EPISODE_LENGTH_S / (DECIMATION * self.model.opt.timestep))
-        )
+        self.renderer = scene.CameraRenderer(self.model, self.data, so101.WRIST_CAMERA, *self.config.image_size) if render else None
+        self.max_episode_steps = 1 << 30 if play else round(EPISODE_LENGTH_S / (DECIMATION * self.model.opt.timestep))
         self._action = np.zeros(self.action_dim)
         self._previous_action = np.zeros(self.action_dim)
         self._step_count = 0
@@ -245,22 +179,15 @@ class PickCubeEnv(gym.Env):
 
         self.joint_vel_weight = JOINT_VEL_CURRICULUM[0][1]
         # 回放时用课程表最后的尺度：策略是按那个精度训出来的。
-        self.reach_std, self.align_std = (
-            REACH_CURRICULUM[-1][1:] if self.play else REACH_CURRICULUM[0][1:]
-        )
+        self.reach_std, self.align_std = REACH_CURRICULUM[-1][1:] if self.play else REACH_CURRICULUM[0][1:]
 
         height, width = self.config.image_size
-        spaces: dict[str, gym.Space] = {
-            "agent_pos": gym.spaces.Box(-np.inf, np.inf, (self.state_dim,), np.float32)
-        }
+        spaces: dict[str, gym.Space] = {"agent_pos": gym.spaces.Box(-np.inf, np.inf, (self.state_dim,), np.float32)}
         if render:
-            spaces["pixels"] = gym.spaces.Dict(
-                {"wrist_cam": gym.spaces.Box(0, 255, (height, width, 3), np.uint8)}
-            )
+            spaces["pixels"] = gym.spaces.Dict({"wrist_cam": gym.spaces.Box(0, 255, (height, width, 3), np.uint8)})
         self.observation_space = gym.spaces.Dict(spaces)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (self.action_dim,), np.float32)
-        self._max_episode_steps = self.max_episode_steps
-        """回合上限，LeRobot 的工具在这里找它。"""
+        self._max_episode_steps = self.max_episode_steps  # 回合上限，LeRobot 的工具在这里找它。
 
         self._randomize_fingertip_friction()
         self.randomize_scene()
@@ -275,10 +202,7 @@ class PickCubeEnv(gym.Env):
         return scene.id_of(self.model, kind, name)
 
     def _sensor_names(self, prefix: str) -> tuple[str, ...]:
-        names = [
-            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_SENSOR, i)
-            for i in range(self.model.nsensor)
-        ]
+        names = [mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_SENSOR, i) for i in range(self.model.nsensor)]
         return tuple(n for n in names if n is not None and n.startswith(prefix))
 
     def _sensor_data(self, name: str) -> np.ndarray:
@@ -358,51 +282,35 @@ class PickCubeEnv(gym.Env):
         必须跟在它后面。
         """
         base = self.config
-        randomization = self.config.randomization
+        randomization = RandomizationConfig()
 
         self._cube: CubeSpec = replace(
             base.cube,
-            position=(
-                float(self.rng.uniform(*CUBE_POSITION_RANGE[0])),
-                float(self.rng.uniform(*CUBE_POSITION_RANGE[1])),
-            ),
-            size=self._uniform(randomization.cube_size, base.cube.size),
+            position=(float(self.rng.uniform(*CUBE_POSITION_RANGE[0])), float(self.rng.uniform(*CUBE_POSITION_RANGE[1]))),
+            size=self._uniform(randomization.cube_size),
             color=scene.shift_hue(base.cube.color, float(self.rng.uniform(*CUBE_HUE_RANGE))),
         )
         self._cube_yaw: float = float(self.rng.uniform(*CUBE_YAW_RANGE))
 
         self._trash: TrashSpec = replace(
             base.trash,
-            position=(
-                float(self.rng.uniform(*TRASH_POSITION_RANGE[0])),
-                float(self.rng.uniform(*TRASH_POSITION_RANGE[1])),
-            ),
-            inner=self._uniform(randomization.trash_size, base.trash.inner),
-            color=scene.shift_hue(base.trash.color, self._uniform(randomization.trash_hue, 0.0)),
+            position=(float(self.rng.uniform(*TRASH_POSITION_RANGE[0])), float(self.rng.uniform(*TRASH_POSITION_RANGE[1]))),
+            inner=self._uniform(randomization.trash_size),
+            color=scene.shift_hue(base.trash.color, self._uniform(randomization.trash_hue)),
         )
 
-        style = base.ground_style
-        if randomization.ground_style:
-            style = str(self.rng.choice(randomization.ground_style))
-        robot_color = (
-            scene.shift_hue(base.robot_color, self._uniform(randomization.robot_hue, 0.0))
-            if base.robot_color is not None
-            else None
-        )
+        style = str(self.rng.choice(randomization.ground_style))
+        robot_color = scene.shift_hue(base.robot_color, self._uniform(randomization.robot_hue)) if base.robot_color else None
         scene.draw_scene(self.model, self._cube, self._trash, style, robot_color)
 
-    def _uniform(self, span: tuple[float, float] | None, default: float | None) -> float | None:
-        if span is None:
-            return default
-        return float(self.rng.uniform(span[0], span[1]))
+    def _uniform(self, span: tuple[float, float]) -> float:
+        return float(self.rng.uniform(*span))
 
     ##
     # 回合控制。
     ##
 
-    def reset(
-        self, seed: int | None = None, options: dict | None = None
-    ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    def reset(self, seed: int | None = None, options: dict | None = None) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         """开始一个新回合，返回它的第一个观测。
 
         场景保持原样：只有状态被恢复。
@@ -443,27 +351,21 @@ class PickCubeEnv(gym.Env):
         scale = np.where(targets >= self._home, high - self._home, self._home - low)
         return np.clip((targets - self._home) / scale, -1.0, 1.0)
 
-    def step(
-        self, action: np.ndarray
-    ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
+    def step(self, action: np.ndarray) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
         """推进一步策略。动作是归一化的关节目标。"""
         self._previous_action[:] = self._action
         self._action[:] = action
         self.data.ctrl[self._actuators] = self._limited(self._targets(action))
         return self._finish_step()
 
-    def step_idle(
-        self,
-    ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
+    def step_idle(self) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
         """推进一步策略，但不给机械臂下指令。
 
         执行器保持上一次收到的控制量，所以机械臂守住自己的姿态：viewer 就是这样推的。
         """
         return self._finish_step()
 
-    def _finish_step(
-        self,
-    ) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
+    def _finish_step(self) -> tuple[dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
         """把物理往前推，并汇报这一步做了什么。"""
         # 正向计算跑在最后一个子步之后，接触传感器读到的才是机械臂真正的状态。
         mujoco.mj_step(self.model, self.data, nstep=DECIMATION)
@@ -501,22 +403,11 @@ class PickCubeEnv(gym.Env):
         qpos[self._joint_qpos] = self._home
         spec = self._cube
         yaw = self._cube_yaw
-        qpos[self._cube_qpos : self._cube_qpos + 3] = (
-            spec.position[0],
-            spec.position[1],
-            spec.size / 2.0,
-        )
-        qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [
-            np.cos(yaw / 2.0),
-            0.0,
-            0.0,
-            np.sin(yaw / 2.0),
-        ]
+        qpos[self._cube_qpos : self._cube_qpos + 3] = (spec.position[0], spec.position[1], spec.size / 2.0)
+        qpos[self._cube_qpos + 3 : self._cube_qpos + 7] = [np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0)]
         self.data.qvel[:] = 0.0
         # 垃圾桶也是自由刚体：位姿和速度都要复位，否则它会带着上一回合的漂移。
-        self.data.qpos[self._trash_qpos : self._trash_qpos + 7] = self.model.qpos0[
-            self._trash_qpos : self._trash_qpos + 7
-        ]
+        self.data.qpos[self._trash_qpos : self._trash_qpos + 7] = self.model.qpos0[self._trash_qpos : self._trash_qpos + 7]
         self.data.ctrl[self._actuators] = self._home
         self.data.time = 0.0
         mujoco.mj_forward(self.model, self.data)
@@ -549,22 +440,14 @@ class PickCubeEnv(gym.Env):
         # 立方体抬离地面多少。躺在地上的高度是 0，抬起来才开始算。
         height = max(0.0, cube[2] - self._cube.size / 2.0)
         # 目标点：桶沿上方、垃圾桶正上方，立方体得被举到这个高度才能被放进去。
-        goal = np.array(
-            [
-                self._trash_x[0],
-                self._trash_x[1],
-                scene.trash_top(self.model) + self._cube.size / 2.0,
-            ]
-        )
+        goal = np.array([self._trash_x[0], self._trash_x[1], scene.trash_top(self.model) + self._cube.size / 2.0])
         place_error = float(np.sum(np.square(cube - goal)))
         position = self.data.qpos[self._joint_qpos]
         velocity = self.data.qvel[self._joint_dof]
         terms = {
             # 夹持点到立方体距离上的高斯核，乘上钳口方向与棱面法线夹角上的高斯核：
             # 够取是两件事，少了哪一件都抓不住。两个核的尺度跟着课程表收紧。
-            "reach": float(
-                np.exp(-reach_error / self.reach_std**2) * np.exp(-(skew**2) / self.align_std**2)
-            ),
+            "reach": float(np.exp(-reach_error / self.reach_std**2) * np.exp(-(skew**2) / self.align_std**2)),
             # 两片钳口同时夹住立方体时是 1.0。
             "grasp": grasp,
             # 立方体抬离地面的高度，以抓到为前提。躺在地上是 0 分，推着走一分钱不给。
@@ -577,10 +460,7 @@ class PickCubeEnv(gym.Env):
             "action_rate": -float(np.sum(np.square(self._action - self._previous_action))),
             # 关节超出行程的范围，按关节求和。
             "joint_pos_limits": -float(
-                np.sum(
-                    np.maximum(self._limits[:, 0] - position, 0.0)
-                    + np.maximum(position - self._limits[:, 1], 0.0)
-                )
+                np.sum(np.maximum(self._limits[:, 0] - position, 0.0) + np.maximum(position - self._limits[:, 1], 0.0))
             ),
             # 关节超出速度阈值的部分，按关节求和。
             "joint_vel_hinge": -float(np.sum(np.maximum(np.abs(velocity) - JOINT_VEL_LIMIT, 0.0))),
@@ -643,12 +523,8 @@ class PickCubeEnv(gym.Env):
         position = self.data.qpos[self._joint_qpos] - self._home
         velocity = self.data.qvel[self._joint_dof]
         if not self.play:
-            position = position + self.rng.uniform(
-                -JOINT_POS_NOISE, JOINT_POS_NOISE, position.shape
-            )
-            velocity = velocity + self.rng.uniform(
-                -JOINT_VEL_NOISE, JOINT_VEL_NOISE, velocity.shape
-            )
+            position = position + self.rng.uniform(-JOINT_POS_NOISE, JOINT_POS_NOISE, position.shape)
+            velocity = velocity + self.rng.uniform(-JOINT_VEL_NOISE, JOINT_VEL_NOISE, velocity.shape)
         pose = np.concatenate([self.data.site_xpos[self._grasp_site], self._closing_direction()])
         return np.concatenate([position, velocity, self._action, pose])
 
@@ -694,11 +570,9 @@ class PickCubeEnv(gym.Env):
             self.renderer.close()
 
 
-TASK_NAME = "pick_cube"
-"""任务自己的名字：gym id 的后半段。"""
+TASK_NAME = "pick_cube"  # 任务自己的名字：gym id 的后半段。
 
-GYM_ID = f"gym_walkbaby/{TASK_NAME}"
-"""LeRobot 的工具靠这个 id 把这个环境建出来。"""
+GYM_ID = f"gym_walkbaby/{TASK_NAME}"  # LeRobot 的工具靠这个 id 把这个环境建出来。
 
 if GYM_ID not in gym.registry:
     gym.register(id=GYM_ID, entry_point="walkbaby.tasks.pick_cube:PickCubeEnv")
