@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import csv
+
 import mujoco
 import numpy as np
 import pytest
@@ -93,11 +95,11 @@ def test_the_gripper_can_pinch_the_cube():
         # 动作 -1 是夹爪合到底。
         env.reset()
         close = np.zeros(env.action_dim)
-        close[-1] = -1.0
+        gripper = so101.ALL_JOINTS.index(so101.GRIPPER_JOINT)
+        close[gripper] = -1.0
         for _ in range(90):
             env.step(close)
-        gripper = env._id(mujoco.mjtObj.mjOBJ_JOINT, so101.GRIPPER_JOINT)
-        assert env.data.qpos[gripper] < so101.GRIPPER_RANGE[0] + 1e-3, "夹爪合不到底"
+        assert env.data.qpos[env._joint_qpos[gripper]] < so101.GRIPPER_RANGE[0] + 1e-3, "夹爪合不到底"
 
         # 摆出那套能夹住立方体的姿态，把立方体放到夹持点上，合拢。
         env.reset()
@@ -109,14 +111,27 @@ def test_the_gripper_can_pinch_the_cube():
         mujoco.mj_forward(env.model, env.data)
 
         action = env._action_for(GRASP_POSE)
-        action[-1] = -1.0
+        action[gripper] = -1.0
         for _ in range(150):
-            env.step(action)
+            *_, info = env.step(action)
 
-        rewards = env._reward_terms()
+        rewards = info["rewards"]
         assert rewards["grasp"] > 0.0, "夹不住立方体"
         # 立方体还在地上，抬起来之前 lift 不该给满分。
         assert rewards["lift"] < 0.3, "立方体还在地上，lift 不该给分"
+
+        # 抬起再平移，不能只在地面夹住。
+        start = env.critic_state
+        pose = GRASP_POSE.copy()
+        pose[gripper] = so101.GRIPPER_RANGE[0]
+        for joint, delta in (("shoulder_lift", -0.25), ("shoulder_pan", -0.2)):
+            pose[so101.ALL_JOINTS.index(joint)] += delta
+            for _ in range(60):
+                _, _, terminated, truncated, info = env.step(env._action_for(pose))
+                assert not terminated and not truncated
+            assert info["rewards"]["grasp"] > 0
+            assert env.critic_state[2] - start[2] > pick_cube.LIFT_HEIGHT
+        assert np.linalg.norm((env.critic_state - start)[:2]) > 0.04
     finally:
         env.close()
 
@@ -131,7 +146,6 @@ def test_the_actor_cannot_see_the_cube():
 
     from walkbaby.train import PRIVILEGED
     from walkbaby.train import PrivilegedCriticEncoder
-    from walkbaby.train import TaskEncoder
     from walkbaby.train import build_policy
     from walkbaby.train import to_tensors
 
@@ -141,7 +155,7 @@ def test_the_actor_cannot_see_the_cube():
         pytest.skip(f"no rendering context: {exc}")
     try:
         observation, _ = env.reset()
-        task = TaskEncoder().embeddings["reach"]
+        task = np.zeros(512, dtype=np.float32)
         state = to_tensors(observation, task, "cpu")
         state[PRIVILEGED] = torch.zeros(1, env.critic_state_dim)
         shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
@@ -155,7 +169,7 @@ def test_the_actor_cannot_see_the_cube():
         env.close()
 
 
-def test_the_training_stack_runs(tmp_path):
+def test_the_training_stack_runs(tmp_path, monkeypatch):
     """RL 栈跑在真场景上：策略能动，日志能落盘。"""
     try:
         env = pick_cube.PickCubeEnv(seed=0, render=True)
@@ -163,14 +177,123 @@ def test_the_training_stack_runs(tmp_path):
         pytest.skip(f"no rendering context: {exc}")
     env.close()
 
-    from walkbaby.train import TaskEncoder
-    from walkbaby.train import train
+    import torch
 
-    train(steps=20, device="cpu", encoder=TaskEncoder(), out=tmp_path, seed=0)
-    rows = (tmp_path / "progress.csv").read_text().splitlines()
-    header = rows[0].split(",")
-    assert header[:2] == ["step", "stage"]
-    for row in rows[1:]:
-        values = dict(zip(header, row.split(","), strict=True))
+    from walkbaby import train
+
+    initial = {}
+    build = train.build_policy
+
+    def record_weights(*args):
+        policy = build(*args)
+        initial["encoder"] = [p.detach().clone() for p in policy.encoder_actor.parameters()]
+        return policy
+
+    monkeypatch.setattr(train, "build_policy", record_weights)
+    path = tmp_path / "progress.csv"
+    path.write_text("old run")
+    policy = train.train(steps=101, device="cpu", out=tmp_path, seed=0)
+    assert any(not torch.equal(a, b) for a, b in zip(initial["encoder"], policy.encoder_actor.parameters(), strict=True))
+    with path.open() as file:
+        rows = list(csv.DictReader(file))
+    assert [row["step"] for row in rows] == ["100", "101"]
+    for row in rows:
         for name in PENALTIES:
-            assert float(values[f"reward/{name}"]) <= 0.0
+            assert float(row[f"reward/{name}"]) <= 0.0
+
+    with np.load(tmp_path / "instructions.npz") as saved:
+        reach = saved["reach"]
+    loaded = train.GaussianActorPolicy.from_pretrained(tmp_path).eval()
+    with train.make_scene(seed=5, play=True) as env:
+        obs, _ = env.reset()
+        state = train.to_tensors(obs, reach, "cpu")
+        expected = train.act(policy.eval(), state, deterministic=True)
+        for _ in range(2):
+            np.testing.assert_allclose(train.act(loaded, state, deterministic=True), expected)
+
+    # 零动作整回合都达不到 reach；不能因为经过 100 步就切换到 grasp。
+    seen = []
+
+    def idle(policy, state, *, deterministic):
+        assert deterministic
+        seen.append(state[train.TASK][0])
+        return np.zeros(len(so101.ALL_JOINTS))
+
+    monkeypatch.setattr(train, "act", idle)
+    assert not train.run(tmp_path, "cpu", episodes=1, seed=5)
+    assert len(seen) == env.unwrapped.max_episode_steps == 300
+    assert all(torch.equal(task, torch.from_numpy(reach)) for task in seen)
+
+
+def test_scene_draw_and_reset():
+    with pick_cube.PickCubeEnv(render=False) as env:
+        model = env.model
+        geom = model.geom(scene.CUBE_GEOM).id
+        for _ in range(100):
+            friction = model.geom_friction[env._fingertips].copy()
+            env.randomize_scene()
+            drawn = model.geom_friction[env._fingertips].copy()
+            assert not np.array_equal(drawn, friction)
+            env.reset()
+            assert np.array_equal(model.geom_friction[env._fingertips], drawn)
+            size = model.geom_size[geom]
+            assert 0.0199 <= 2 * size[0] <= 0.0201
+            assert env.critic_state[2] == pytest.approx(size[0])
+            assert model.geom_rbound[geom] == pytest.approx(np.linalg.norm(size))
+            np.testing.assert_allclose(model.geom_aabb[geom, 3:], size)
+            np.testing.assert_allclose(model.bvh_aabb[model.body_bvhadr[env._target_body], 3:], size)
+            assert 0.085 <= scene.trash_width(model) <= 0.095
+
+
+def test_success_requires_release_in_live_bin(monkeypatch):
+    with pick_cube.PickCubeEnv(render=False) as env:
+        trash = env.data.qpos[env._trash_qpos : env._trash_qpos + 7]
+        cube = env.data.qpos[env._cube_qpos : env._cube_qpos + 3]
+        cube[:] = [*trash[:2], scene.trash_bottom(env.model) + env._cube.size / 2]
+        mujoco.mj_forward(env.model, env.data)
+        assert env._inside_trash()
+        monkeypatch.setattr(env, "_pinched", lambda: True)
+        _, _, terminated, _, info = env.step_idle()
+        assert not terminated and not info["rewards"]["success"]
+        monkeypatch.setattr(env, "_pinched", lambda: False)
+        _, _, terminated, _, info = env.step_idle()
+        assert terminated and info["causes"]["success"] and info["rewards"]["success"]
+
+        trash[2] = 0.1
+        mujoco.mj_forward(env.model, env.data)
+        assert not env._inside_trash()
+        trash[2] = 0
+        trash[3:] = [np.cos(np.pi / 8), 0, 0, np.sin(np.pi / 8)]
+        cube[:2] = trash[:2] + scene.trash_width(env.model) * 0.4
+        mujoco.mj_forward(env.model, env.data)
+        assert not env._inside_trash()
+        trash[3:] = [np.sqrt(0.5), np.sqrt(0.5), 0, 0]
+        mujoco.mj_forward(env.model, env.data)
+        cube[:] = trash[:3] + env._trash_rotation[:, 2] * 0.02
+        mujoco.mj_forward(env.model, env.data)
+        assert not env._inside_trash()
+
+
+def test_stage_advances_only_on_its_own_weighted_term():
+    from walkbaby.train import Stage
+
+    stage = Stage()
+    for name, term, threshold in (("reach", "reach", 0.8), ("grasp", "lift", 0.5), ("carry", "place", 0.5), ("release", "success", 0.5)):
+        rewards = pick_cube.REWARD_WEIGHTS.copy()
+        rewards[term] *= threshold
+        assert not stage.advance(rewards)
+        assert stage.name == name
+        assert stage.advance(pick_cube.REWARD_WEIGHTS)
+    assert stage.name == "release"
+
+
+def test_size_noise_is_relative_to_configured_cube():
+    config = pick_cube.PickCubeConfig(
+        cube=scene.CubeSpec(size=0.022),
+        randomization=pick_cube.RandomizationConfig(cube_size_offset=(0.0001, 0.0001)),
+    )
+    with pick_cube.PickCubeEnv(config, render=False) as env:
+        for _ in range(3):
+            env.randomize_scene()
+            env.reset()
+            assert env.critic_state[2] == pytest.approx(0.0221 / 2)

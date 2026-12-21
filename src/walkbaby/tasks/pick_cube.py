@@ -121,7 +121,11 @@ class RandomizationConfig:
     范围取自 docs/task-design/pick-cube.md 第 9 节。
     """
 
-    cube_size: tuple[float, float] = (0.0299, 0.0301)
+    cube_position: tuple[tuple[float, float], tuple[float, float]] = CUBE_POSITION_RANGE
+    cube_yaw: tuple[float, float] = CUBE_YAW_RANGE
+    cube_hue: tuple[float, float] = CUBE_HUE_RANGE
+    trash_position: tuple[tuple[float, float], tuple[float, float]] = TRASH_POSITION_RANGE
+    cube_size_offset: tuple[float, float] = (-0.0001, 0.0001)
     trash_size: tuple[float, float] = (0.085, 0.095)
     trash_hue: tuple[float, float] = (-10.0, 10.0)
     ground_style: tuple[str, ...] = scene.STYLES
@@ -136,6 +140,7 @@ class PickCubeConfig:
     trash: TrashSpec = field(default_factory=TrashSpec)
     robot_color: RGBA | None = (0.8, 0.8, 0.8, 1.0)
     image_size: tuple[int, int] = (128, 96)  # 腕部相机的画面：高 128 像素，宽 96 像素。
+    randomization: RandomizationConfig = field(default_factory=RandomizationConfig)
 
 
 class PickCubeEnv(gym.Env):
@@ -155,7 +160,7 @@ class PickCubeEnv(gym.Env):
         self.model = scene.build_model()
         self.data = mujoco.MjData(self.model)
         self.renderer = scene.CameraRenderer(self.model, self.data, so101.WRIST_CAMERA, *self.config.image_size) if render else None
-        self.max_episode_steps = 1 << 30 if play else round(EPISODE_LENGTH_S / (DECIMATION * self.model.opt.timestep))
+        self.max_episode_steps = round(EPISODE_LENGTH_S / (DECIMATION * self.model.opt.timestep))
         self._action = np.zeros(self.action_dim)
         self._previous_action = np.zeros(self.action_dim)
         self._step_count = 0
@@ -189,7 +194,6 @@ class PickCubeEnv(gym.Env):
         self.action_space = gym.spaces.Box(-1.0, 1.0, (self.action_dim,), np.float32)
         self._max_episode_steps = self.max_episode_steps  # 回合上限，LeRobot 的工具在这里找它。
 
-        self._randomize_fingertip_friction()
         self.randomize_scene()
         self.reset()
 
@@ -282,19 +286,20 @@ class PickCubeEnv(gym.Env):
         必须跟在它后面。
         """
         base = self.config
-        randomization = RandomizationConfig()
+        randomization = base.randomization
+        self._randomize_fingertip_friction()
 
         self._cube: CubeSpec = replace(
             base.cube,
-            position=(float(self.rng.uniform(*CUBE_POSITION_RANGE[0])), float(self.rng.uniform(*CUBE_POSITION_RANGE[1]))),
-            size=self._uniform(randomization.cube_size),
-            color=scene.shift_hue(base.cube.color, float(self.rng.uniform(*CUBE_HUE_RANGE))),
+            position=tuple(self._uniform(span) for span in randomization.cube_position),
+            size=base.cube.size + self._uniform(randomization.cube_size_offset),
+            color=scene.shift_hue(base.cube.color, self._uniform(randomization.cube_hue)),
         )
-        self._cube_yaw: float = float(self.rng.uniform(*CUBE_YAW_RANGE))
+        self._cube_yaw: float = self._uniform(randomization.cube_yaw)
 
         self._trash: TrashSpec = replace(
             base.trash,
-            position=(float(self.rng.uniform(*TRASH_POSITION_RANGE[0])), float(self.rng.uniform(*TRASH_POSITION_RANGE[1]))),
+            position=tuple(self._uniform(span) for span in randomization.trash_position),
             inner=self._uniform(randomization.trash_size),
             color=scene.shift_hue(base.trash.color, self._uniform(randomization.trash_hue)),
         )
@@ -372,11 +377,12 @@ class PickCubeEnv(gym.Env):
         mujoco.mj_forward(self.model, self.data)
         self._step_count += 1
 
-        rewards = self._reward_terms()
-        causes = self._termination_causes()
+        diagnostics = self._diagnostics()
+        rewards = self._reward_terms(diagnostics)
+        causes = self._termination_causes(success=bool(rewards["success"]))
         terminated = any(causes.values())
         truncated = self._step_count >= self.max_episode_steps
-        info = {"rewards": rewards, "causes": causes, "diagnostics": self._diagnostics()}
+        info = {"rewards": rewards, "causes": causes, "diagnostics": diagnostics}
         return self._observe(), float(sum(rewards.values())), terminated, truncated, info
 
     def set_iteration(self, iteration: int, total: int = 100_000) -> None:
@@ -426,7 +432,7 @@ class PickCubeEnv(gym.Env):
     # 奖励。每个奖励项返回 >= 0，每个惩罚项返回 <= 0。
     ##
 
-    def _reward_terms(self) -> dict[str, float]:
+    def _reward_terms(self, diagnostics: dict[str, float]) -> dict[str, float]:
         """当前这一步的加权奖励项。
 
         ``lift`` 和 ``place`` 只在夹爪咬着立方体时才付，所以把它推着走一分钱不给。
@@ -434,13 +440,13 @@ class PickCubeEnv(gym.Env):
         cube = self.data.xpos[self._target_body]
         # 抓着：两片钳口对着夹住立方体。
         grasp = float(self._pinched())
-        reach_error = float(np.sum(np.square(cube - self.data.site_xpos[self._grasp_site])))
+        reach_error = diagnostics["pinch_distance"] ** 2
         # 钳口方向和立方体棱面法线的夹角。
-        skew = self._face_skew()
+        skew = diagnostics["skew"]
         # 立方体抬离地面多少。躺在地上的高度是 0，抬起来才开始算。
         height = max(0.0, cube[2] - self._cube.size / 2.0)
         # 目标点：桶沿上方、垃圾桶正上方，立方体得被举到这个高度才能被放进去。
-        goal = np.array([self._trash_x[0], self._trash_x[1], scene.trash_top(self.model) + self._cube.size / 2.0])
+        goal = self.data.xpos[self._trash_body] + self._trash_rotation[:, 2] * (scene.trash_top(self.model) + self._cube.size / 2.0)
         place_error = float(np.sum(np.square(cube - goal)))
         position = self.data.qpos[self._joint_qpos]
         velocity = self.data.qvel[self._joint_dof]
@@ -455,7 +461,7 @@ class PickCubeEnv(gym.Env):
             # 立方体到目标点的距离，以抓到为前提。
             "place": float(np.exp(-place_error / PLACE_STD**2) * grasp),
             # 立方体确实掉进垃圾桶时是 1.0。
-            "success": 1.0 if self._inside_trash() else 0.0,
+            "success": float(not grasp and self._inside_trash()),
             # 相邻两步之间动作变化的平方和。
             "action_rate": -float(np.sum(np.square(self._action - self._previous_action))),
             # 关节超出行程的范围，按关节求和。
@@ -483,25 +489,26 @@ class PickCubeEnv(gym.Env):
     # 终止。
     ##
 
+    @property
+    def _trash_rotation(self) -> np.ndarray:
+        return self.data.xmat[self._trash_body].reshape(3, 3)
+
     def _inside_trash(self) -> bool:
-        """立方体中心在垃圾桶净宽之内、又在桶沿之下时为真。
+        """在桶的实时局部坐标系检查立方体中心；翻倒的桶不算投放。"""
+        rotation = self._trash_rotation
+        if rotation[2, 2] <= np.sqrt(0.5):  # 桶轴偏离竖直方向至少 45°
+            return False
+        x, y, z = rotation.T @ (self.data.xpos[self._target_body] - self.data.xpos[self._trash_body])
+        return bool(
+            max(abs(x), abs(y)) < scene.trash_width(self.model) / 2 and scene.trash_bottom(self.model) < z < scene.trash_top(self.model)
+        )
 
-        垃圾桶是自由刚体，会被夹爪推走，所以判据读它的实时位置，而不是场景画出来的
-        那个位置。
-        """
-        cube = self.data.xpos[self._target_body]
-        half = scene.trash_width(self.model) / 2.0
-        offset_x = cube[0] - self._trash_x[0]
-        offset_y = cube[1] - self._trash_x[1]
-        inside_xy = (abs(offset_x) < half) and (abs(offset_y) < half)
-        return bool(inside_xy and cube[2] < scene.trash_top(self.model))
-
-    def _termination_causes(self) -> dict[str, bool]:
+    def _termination_causes(self, *, success: bool) -> dict[str, bool]:
         """此刻哪些结束条件成立。"""
         cube = self.data.xpos[self._target_body]
         forces = np.linalg.norm(self._contacts(self._collision_sensors), axis=-1)
         return {
-            "success": self._inside_trash(),
+            "success": success,
             "cube_dropped": bool(cube[2] < FLOOR_HEIGHT),
             "ee_workspace_collision": bool(forces.max() > CONTACT_FORCE_LIMIT),
             "nan": not bool(np.isfinite(self.data.qpos).all()),

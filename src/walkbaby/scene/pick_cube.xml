@@ -106,7 +106,7 @@
     <!-- 策略要捡起来的立方体。它的颜色和位置每次抽场景时重抽。
          下面的尺寸、质量和颜色只是占位：运行时 scene.draw_scene 会把它们写掉
          （默认 20 mm，是这只夹爪唯一夹得稳的尺寸）。 -->
-    <body name="cube" pos="0.17 -0.07 0.015">
+    <body name="cube" pos="0.17 -0.07 0.010">
       <freejoint name="cube_joint"/>
       <geom name="cube_geom" type="box" size="0.01 0.01 0.01" mass="0.01"
             condim="6" friction="1 0.005 0.0001" rgba="0.85 0.15 0.12 1"/>

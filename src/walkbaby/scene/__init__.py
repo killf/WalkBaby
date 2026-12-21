@@ -101,6 +101,29 @@ def shift_hue(color: RGBA, degrees: float) -> RGBA:
     return (red, green, blue, color[3])
 
 
+def _update_box_bounds(model: mujoco.MjModel, body: int) -> None:
+    """修改 box 后同步碰撞包围盒。BVH 在惯性坐标系里，子节点编号相对本体。"""
+    start = model.body_bvhadr[body]
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, model.body_iquat[body])
+    to_inertial = rotation.reshape(3, 3).T
+    for node in reversed(range(start, start + model.body_bvhnum[body])):
+        geom = model.bvh_nodeid[node]
+        bounds = model.bvh_aabb[node]
+        if geom >= 0:
+            # 立方体和桶的 box 都与各自的 body 轴对齐。
+            size = model.geom_size[geom]
+            model.geom_aabb[geom, 3:] = size
+            model.geom_rbound[geom] = np.linalg.norm(size)
+            bounds[:3] = to_inertial @ (model.geom_pos[geom] - model.body_ipos[body])
+            bounds[3:] = abs(to_inertial) @ size
+        else:
+            children = model.bvh_aabb[start + model.bvh_child[node]]
+            low = (children[:, :3] - children[:, 3:]).min(axis=0)
+            high = (children[:, :3] + children[:, 3:]).max(axis=0)
+            bounds[:3], bounds[3:] = (low + high) / 2, (high - low) / 2
+
+
 def draw_scene(model: mujoco.MjModel, cube: CubeSpec, trash: TrashSpec, style: str, robot_color: RGBA | None) -> None:
     """把一整个场景写进编译好的模型。
 
@@ -115,6 +138,8 @@ def draw_scene(model: mujoco.MjModel, cube: CubeSpec, trash: TrashSpec, style: s
     model.body_mass[body] = cube.mass
     model.body_inertia[body] = cube.mass * cube.size**2 / 6.0
 
+    _update_box_bounds(model, body)
+
     # 垃圾桶。MuJoCo 的颜色取自 geom，不是材质。
     width = trash_width(model)
     scale = (trash.inner / width) if trash.inner is not None else 1.0
@@ -125,6 +150,7 @@ def draw_scene(model: mujoco.MjModel, cube: CubeSpec, trash: TrashSpec, style: s
         model.geom_pos[geom][:2] *= scale
         model.geom_rgba[geom] = trash.color
     body = id_of(model, mujoco.mjtObj.mjOBJ_BODY, TRASH_BODY)
+    _update_box_bounds(model, body)
     model.body_pos[body] = (trash.position[0], trash.position[1], 0.0)
     model.body_quat[body] = (1.0, 0.0, 0.0, 0.0)
     # 垃圾桶是自由刚体，它的实时位姿由 qpos 决定：只写 body_pos 什么也不会动。
@@ -187,6 +213,12 @@ def trash_width(model: mujoco.MjModel) -> float:
     """
     wall = id_of(model, mujoco.mjtObj.mjOBJ_GEOM, _trash_geom("wall_px"))
     return 2.0 * (model.geom_pos[wall][0] - model.geom_size[wall][0])
+
+
+def trash_bottom(model: mujoco.MjModel) -> float:
+    """桶底内表面在桶坐标系里的高度。"""
+    floor = model.geom(_trash_geom("floor"))
+    return float(floor.pos[2] + floor.size[2])
 
 
 def trash_top(model: mujoco.MjModel) -> float:

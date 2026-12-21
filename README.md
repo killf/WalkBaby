@@ -26,14 +26,25 @@ src/walkbaby/
 ```bash
 uv sync --extra cuda --extra lerobot
 uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q
-MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu
+MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu --out logs/smoke
 uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl
 uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl
 ```
 
+The 60-step smoke run checks collection. Use at least 64 steps to exercise a
+SAC update. A new run replaces the log and checkpoint in its output directory;
+use a separate directory per experiment. Logs include the final partial window.
+
+Training and replay advance only on the current stage's reward threshold, with
+300 steps for the entire episode. Replay uses deterministic actions by default;
+use `--episodes` to set the number of trials (default 10), `--stochastic` to sample,
+and `--seed` to select the first evaluation scene.
+Keep `instructions.npz` alongside the checkpoint: it stores the exact four CLIP
+vectors used in training.
+
 The domain randomization is always on: the cube's pose, size and hue, the bin's
-pose, size and hue, the ground's style and the robot's colour are redrawn for
-every scene.
+pose, size and hue, the ground style, the robot's colour and fingertip friction
+are redrawn for every scene.
 
 Conventions, invariants and how to read a run: [AGENTS.md](AGENTS.md).
 Task design: [docs/task-design/pick-cube.md](docs/task-design/pick-cube.md).

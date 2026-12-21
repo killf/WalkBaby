@@ -6,6 +6,7 @@ from collections import Counter
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 import gymnasium as gym
 import numpy as np
@@ -28,8 +29,6 @@ from walkbaby.tasks import pick_cube
 CLIP_MODEL = "openai/clip-vit-base-patch32"
 BUFFER_CAPACITY = 10_000
 BATCH_SIZE = 64
-STAGE_STEPS = 100
-EPISODES = 10
 
 PRIVILEGED_CRITIC = True
 
@@ -46,47 +45,41 @@ class WalkBabyEnvConfig(EnvConfig):
 
     task: str | None = pick_cube.TASK_NAME
     fps: int = 30
-    """控制率：30 Hz，真实驱动跑的就是这个。"""
 
 
 SUBTASKS: dict[str, dict] = {
     "reach": {
-        "prompt": "move the gripper to the {colour} cube",
+        "prompt": "move the gripper to the cube",
         "reward": ("reach",),
         "done": ("reach", 0.8),
     },
     "grasp": {
-        "prompt": "close the gripper around the {colour} cube and lift it",
+        "prompt": "close the gripper around the cube and lift it",
         "reward": ("reach", "grasp", "lift"),
         "done": ("lift", 0.5),
     },
     "carry": {
-        "prompt": "carry the {colour} cube over to the trash can",
+        "prompt": "carry the cube over to the trash can",
         "reward": ("reach", "grasp", "lift", "place"),
         "done": ("place", 0.5),
     },
     "release": {
-        "prompt": "drop the {colour} cube into the trash can",
+        "prompt": "drop the cube into the trash can",
         "reward": ("reach", "grasp", "lift", "place", "success"),
         "done": ("success", 0.5),
     },
 }
 
-STAGES = tuple(SUBTASKS)
 
-
-class TaskEncoder:
-    """每个子任务的提示词，编码成 CLIP 文本向量。"""
-
-    def __init__(self, colour: str = "red", device: str = "cpu") -> None:
-        tokenizer = CLIPTokenizer.from_pretrained(CLIP_MODEL)
-        model = CLIPTextModel.from_pretrained(CLIP_MODEL).to(device).eval()
-        self.embeddings: dict[str, torch.Tensor] = {}
-        with torch.no_grad():
-            for name, spec in SUBTASKS.items():
-                prompt = spec["prompt"].format(colour=colour)
-                tokens = tokenizer([prompt], padding=True, return_tensors="pt").to(device)
-                self.embeddings[name] = model(**tokens).pooler_output[0].float().cpu()
+@torch.no_grad()
+def encode_tasks(device: str) -> dict[str, np.ndarray]:
+    """训练前一次性编码四条指令，回放直接读检查点里的向量。"""
+    tokenizer = CLIPTokenizer.from_pretrained(CLIP_MODEL)
+    model = CLIPTextModel.from_pretrained(CLIP_MODEL).to(device).eval()
+    prompts = [spec["prompt"] for spec in SUBTASKS.values()]
+    tokens = tokenizer(prompts, padding=True, return_tensors="pt").to(device)
+    vectors = model(**tokens).pooler_output.float().cpu().numpy()
+    return dict(zip(SUBTASKS, vectors, strict=True))
 
 
 PROCESSOR = VanillaObservationProcessorStep()
@@ -101,12 +94,12 @@ def make_scene(**kwargs) -> gym.Env:
     return gym.make(config.gym_id, disable_env_checker=config.disable_env_checker, **config.gym_kwargs, **kwargs)
 
 
-def to_tensors(obs: dict[str, np.ndarray], task: torch.Tensor, device: str) -> dict[str, torch.Tensor]:
+def to_tensors(obs: dict[str, np.ndarray], task: np.ndarray, device: str) -> dict[str, torch.Tensor]:
     """场景的一次观测，变成策略要的、大小为 1 的一个批次。
 
     处理器把场景的词汇换成 LeRobot 的，再把相机变成编码器要的浮点张量。
     """
-    batch = PROCESSOR.observation({**obs, "environment_state": task.numpy()})
+    batch = PROCESSOR.observation({**obs, "environment_state": task})
     return {key: value.to(device) for key, value in batch.items()}
 
 
@@ -155,8 +148,16 @@ def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str
     return GaussianActorPolicy(config)
 
 
-def act(policy: GaussianActorPolicy, state: dict[str, torch.Tensor]) -> np.ndarray:
-    return policy.select_action(state)[0].cpu().numpy()
+@torch.no_grad()
+def act(policy: GaussianActorPolicy, state: dict[str, torch.Tensor], *, deterministic: bool = False) -> np.ndarray:
+    if deterministic:
+        # LeRobot 的 select_action 即使在 eval 下也采样。直接走均值分支，不消耗随机数。
+        actor = policy.actor
+        features = actor.encoder(state)
+        action = torch.tanh(actor.mean_layer(actor.network(features)))
+    else:
+        action = policy.select_action(state)
+    return action[0].cpu().numpy()
 
 
 def with_privileged(state: dict[str, torch.Tensor], env: pick_cube.PickCubeEnv, device: str) -> dict[str, torch.Tensor]:
@@ -168,30 +169,34 @@ def with_privileged(state: dict[str, torch.Tensor], env: pick_cube.PickCubeEnv, 
     return {**state, PRIVILEGED: value}
 
 
-def stage_reached(spec: dict, rewards: dict[str, float]) -> bool:
-    """这个阶段是不是做完了。
+class Stage:
+    """训练和回放共用同一条阶段路径，只有达标才切换指令。"""
 
-    ``done`` 是那个奖励项和它得越过的阈值。``info["rewards"]`` 里是加权后的值，所以
-    阈值要换算回该项自己的单位。
-    """
-    term, threshold = spec["done"]
-    return rewards[term] > threshold * pick_cube.REWARD_WEIGHTS[term]
+    def __init__(self) -> None:
+        self._remaining = iter(SUBTASKS)
+        self.name = next(self._remaining)
+
+    def advance(self, rewards: dict[str, float]) -> bool:
+        term, threshold = SUBTASKS[self.name]["done"]
+        reached = rewards[term] > threshold * pick_cube.REWARD_WEIGHTS[term]
+        if reached:
+            self.name = next(self._remaining, self.name)
+        return reached
 
 
-def write_log(path: Path, step: int, stage: str, rewards: dict[str, float], ends: Counter, diagnostics: dict[str, float]) -> None:
+def write_log(file: TextIO, step: int, stage: str, rewards: dict[str, float], ends: Counter, diagnostics: dict[str, float]) -> None:
     """把这一段的平均奖励项和回合结束原因写进 CSV。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
     row = {"step": step, "stage": stage} | {f"reward/{k}": v for k, v in rewards.items()}
     row |= {f"terminated/{k}": v for k, v in ends.items()}
     row |= {f"diagnostic/{k}": v for k, v in diagnostics.items()}
-    with path.open("a", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=list(row))
-        if file.tell() == 0:
-            writer.writeheader()
-        writer.writerow(row)
+    writer = csv.DictWriter(file, fieldnames=list(row))
+    if file.tell() == 0:
+        writer.writeheader()
+    writer.writerow(row)
+    file.flush()
 
 
-def train(steps: int, device: str, encoder: TaskEncoder, out: Path, seed: int) -> GaussianActorPolicy:
+def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
     """训一个策略，让它按子任务的顺序走完一整个回合。
 
     ``seed`` 固定这次运行的场景抽取、初始权重和采样。少了它，两次运行连初始权重都不一样，
@@ -199,13 +204,26 @@ def train(steps: int, device: str, encoder: TaskEncoder, out: Path, seed: int) -
 
     策略和 ``progress.csv`` 都落在 ``out`` 里。
     """
+    if steps <= 0:
+        raise ValueError("steps 必须大于 0")
+    embeddings = encode_tasks(device)
     torch.manual_seed(seed)
-    env = make_scene(seed=seed, render=True)
-    stage = 0
-    task = encoder.embeddings[STAGES[0]]
+    out.mkdir(parents=True, exist_ok=True)
+    with make_scene(seed=seed, render=True) as env, (out / "progress.csv").open("w", newline="") as log:
+        policy = _train(env, steps, device, embeddings, log)
+    policy.save_pretrained(out)
+    np.savez(out / "instructions.npz", **embeddings)
+    return policy
 
+
+def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarray], log: TextIO) -> GaussianActorPolicy:
+    def observe(obs):
+        state = to_tensors(obs, embeddings[stage.name], device)
+        return with_privileged(state, env.unwrapped, device) if PRIVILEGED_CRITIC else state
+
+    stage = Stage()
     obs, _ = env.reset()
-    state = with_privileged(to_tensors(obs, task, device), env.unwrapped, device)
+    state = observe(obs)
     shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
     policy = build_policy(shape, env.action_space.shape[0], device)
     if PRIVILEGED_CRITIC:
@@ -225,15 +243,12 @@ def train(steps: int, device: str, encoder: TaskEncoder, out: Path, seed: int) -
     logged = 0
     for step in range(steps):
         env.unwrapped.set_iteration(step, steps)
-        spec = SUBTASKS[STAGES[stage]]
+        spec = SUBTASKS[stage.name]
         action = act(policy, state)
         next_obs, _, terminated, truncated, info = env.step(action)
         rewards = info["rewards"]
-        if stage_reached(spec, rewards):
-            # 这个阶段做完了：换下一条指令，下一个状态就带着它。
-            stage = min(stage + 1, len(STAGES) - 1)
-            task = encoder.embeddings[STAGES[stage]]
-        next_state = with_privileged(to_tensors(next_obs, task, device), env.unwrapped, device)
+        stage.advance(rewards)
+        next_state = observe(next_obs)
         buffer.add(
             state=state,
             action=torch.as_tensor(action, device=device).unsqueeze(0),
@@ -244,26 +259,27 @@ def train(steps: int, device: str, encoder: TaskEncoder, out: Path, seed: int) -
             done=terminated,
             truncated=truncated,
         )
-        obs, state = next_obs, next_state
+        state = next_state
         for name, value in rewards.items():
             window[name] += value
         for name, value in info["diagnostics"].items():
             diagnostics[name] += value
         if buffer.size >= BATCH_SIZE:
             algorithm.update(iter([buffer.sample(BATCH_SIZE)]))
+        window_stage = stage.name
         if terminated or truncated:
             # 训练时每到一个回合边界就重抽一个场景，阶段从头开始。
             ends.update(name for name, hit in info["causes"].items() if hit)
-            stage = 0
-            task = encoder.embeddings[STAGES[0]]
-            env.unwrapped.randomize_scene()
-            obs, _ = env.reset()
-            state = with_privileged(to_tensors(obs, task, device), env.unwrapped, device)
-        if step % 100 == 0:
+            if step + 1 < steps:
+                stage = Stage()
+                env.unwrapped.randomize_scene()
+                obs, _ = env.reset()
+                state = observe(obs)
+        if (step + 1) % 100 == 0 or step + 1 == steps:
             write_log(
-                out / "progress.csv",
-                step,
-                STAGES[stage],
+                log,
+                step + 1,
+                window_stage,
                 {name: value / (step + 1 - logged) for name, value in window.items()},
                 ends,
                 {name: value / (step + 1 - logged) for name, value in diagnostics.items()},
@@ -273,42 +289,29 @@ def train(steps: int, device: str, encoder: TaskEncoder, out: Path, seed: int) -
             ends = Counter({name: 0 for name in pick_cube.CAUSES})
             logged = step + 1
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    policy.save_pretrained(out)
     return policy
 
 
-def run(out: Path, device: str, encoder: TaskEncoder, episodes: int) -> Counter:
-    """回放训练好的策略，数一下每个阶段各完成了多少次。
-
-    四个阶段共用一个回合——机械臂一直抓着它刚抓到的立方体——所以只有回合本身结束时环境才复位。
-    """
+def run(out: Path, device: str, episodes: int, seed: int = 0, *, stochastic: bool = False) -> Counter:
+    """逐场评估，只有奖励达标才切换指令；整个回合共用训练时的步数上限。"""
+    torch.manual_seed(seed)
+    with np.load(out / "instructions.npz") as saved:
+        embeddings = dict(saved)
     policy = GaussianActorPolicy.from_pretrained(out).to(device).eval()
     counts: Counter = Counter()
-
     for episode in range(episodes):
-        # 每个回合换一个种子：不然十次评估跑的是同一场景，等于只评估了一次。
-        env = make_scene(seed=episode, render=True, play=True)
-        obs, _ = env.reset()
-        task = encoder.embeddings[STAGES[0]]
-        state = to_tensors(obs, task, device)
-        for index, name in enumerate(STAGES):
-            spec = SUBTASKS[name]
-            for _ in range(STAGE_STEPS):
-                action = act(policy, state)
+        with make_scene(seed=seed + episode, render=True, play=True) as env:
+            obs, _ = env.reset()
+            stage = Stage()
+            while True:
+                name = stage.name
+                state = to_tensors(obs, embeddings[name], device)
+                action = act(policy, state, deterministic=not stochastic)
                 obs, _, terminated, truncated, info = env.step(action)
-                state = to_tensors(obs, task, device)
-                if stage_reached(spec, info["rewards"]):
+                if stage.advance(info["rewards"]):
                     counts[name] += 1
-                    break
                 if terminated or truncated:
                     break
-            if terminated or truncated:
-                # 回合结束了：环境自己不复位，由这里（调用方）调 reset() 把状态恢复回去。
-                obs, _ = env.reset()
-                break
-            task = encoder.embeddings[STAGES[min(index + 1, len(STAGES) - 1)]]
-            state = to_tensors(obs, task, device)
     return counts
 
 
@@ -319,16 +322,18 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("logs/rl"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--episodes", type=int, default=10, help="回放回合数")
+    parser.add_argument("--stochastic", action="store_true", help="回放时从策略采样，默认用确定性动作")
     args = parser.parse_args()
-    encoder = TaskEncoder(device=args.device)
-
     if args.mode == "play":
-        counts = run(out=args.out, device=args.device, encoder=encoder, episodes=EPISODES)
-        for name in STAGES:
-            print(f"{name}: {counts[name]}/{EPISODES}")
+        if args.episodes < 1:
+            parser.error("--episodes 必须大于 0")
+        counts = run(out=args.out, device=args.device, episodes=args.episodes, seed=args.seed, stochastic=args.stochastic)
+        for name in SUBTASKS:
+            print(f"{name}: {counts[name]}/{args.episodes}")
         return
 
-    train(steps=args.steps, device=args.device, encoder=encoder, out=args.out, seed=args.seed)
+    train(steps=args.steps, device=args.device, out=args.out, seed=args.seed)
 
 
 if __name__ == "__main__":

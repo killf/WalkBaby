@@ -6,13 +6,13 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 ## 1. Goal and success definition
 
-**[confirmed]** The policy starts from a home pose, finds the target cube among coloured distractors on the floor, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
+**[confirmed]** The policy starts from a home pose, finds the single randomly coloured cube on the floor, pinches it, lifts it, carries it over the box beside it, and releases it into the box.
 
-**Success criterion**: the cube's centre lies inside the box's inner footprint and below the rim top. Meeting the criterion terminates the episode and pays the `success` bonus on that step. The 0.5 s hold is not implemented in the first version.
+**Success criterion**: the jaws no longer pinch the cube and its centre lies inside the box's inner footprint, above the inner floor and below the wall top, all in the live box frame. A box tilted 45° or more from upright does not count. Meeting the criterion terminates the episode and pays the `success` bonus on that step. The 0.5 s hold is not implemented in the first version.
 
 Out of scope: several target cubes, stacking, snapping bricks together.
 
-Because the target is identified by **colour**, the policy must use the camera; a state-only policy cannot tell the target cube from the green, blue and yellow distractors.
+The cube position is randomized and hidden from the actor. The wrist camera is its only source of target location; stage prompts do not specify a colour.
 
 ## 2. Embodiment model
 
@@ -75,13 +75,12 @@ The check that settles it at run time: on every run, every `reward/<penalty>` co
 
 ## 3. Object and scene
 
-### 3.1 The target, the distractors and the box
+### 3.1 The target and the box
 
 **[confirmed]** The target is a **20 mm cube**, on the floor, 10 g. The width was re-measured in this repository's own scene and 20 mm is the only size the gripper holds reliably (§3.3); 30 mm is pinched by an edge and dropped. The real cube must be measured.
 
-- Distractors: green, blue and yellow cubes of the same size, elsewhere on the floor.
 - Box: inner 90 mm, rim 35 mm above a 4 mm floor, 4 mm walls — LeRobot's proportions. Those numbers live in `trash/open_box.xml` and nowhere else: the environment reads the clear width and the rim back from the compiled model, and a randomized width is a scaling of it. It sits beside the target, and the release happens above the rim, so the jaws never enter the box.
-- Floor: there is no table. The arm stands on the ground and the cubes and the bin stand beside it, so the floor is the workspace surface; the cube's initial pose is randomised within a fixed range.
+- Floor: there is no table. The arm stands on the ground and the cube and the bin stand beside it, so the floor is the workspace surface; the cube's initial pose is randomised within a fixed range.
 
 ### 3.2 Measured grasp geometry
 
@@ -207,7 +206,7 @@ same number available.
 
 In training the actor's proprioception gets uniform noise (±0.01 rad, ±1.5 rad/s); `play` mode disables it. The end-effector pose is not given extra noise: it is derived from the joints, so it inherits their noise.
 
-**[confirmed] D8, settled** The encoder is LeRobot's own, not ours: `GaussianActorPolicy` reads the wrist image with four convolutions (32 channels, 7×7/5×5/3×3/3×3, stride 2), pools the maps to a 8-wide spatial grid and projects them to the latent; the image's latent, the instruction's latent and the joint state are then concatenated, so one policy reads "move the gripper to the red cube" and "carry the red cube over to the trash can" as different instructions. What the repository owns is the observation contract — a 128×96 wrist frame in raw `[0, 255]` — and the camera that produces it.
+**[confirmed] D8, settled** The encoder is LeRobot's own, not ours: `GaussianActorPolicy` reads the wrist image with four convolutions (32 channels, 7×7/5×5/3×3/3×3, stride 2), pools the maps to a 8-wide spatial grid and projects them to the latent; the image's latent, the instruction's latent and the joint state are then concatenated, so one policy reads "move the gripper to the cube" and "carry the cube over to the trash can" as different instructions. What the repository owns is the observation contract — a 128×96 wrist frame in raw `[0, 255]` — and the camera that produces it.
 
 The deployment adapter resizes the real camera frames to the same 128×96 and feeds them as raw `[0, 255]` bytes. The `/255` scaling is done by LeRobot's own observation processor and has to be inside the exported graph; the deployment side must not apply it again. There is no mean/std observation normalizer in the training path yet, so there is none to bake in.
 
@@ -373,7 +372,7 @@ The cube pose is randomised from the first step (±30 mm in x and y, ±0.1 rad y
 | Cube | Position, orientation | x 130–220 mm, y −160–−30 mm, ±0.1 rad yaw | Implemented, every scene drawn (`CUBE_POSITION_RANGE`, `CUBE_YAW_RANGE`). The yaw is small because the grip only holds within ~25° of a face normal (§3.3) |
 | Cube | Colour | The whole hue circle | Implemented, every scene drawn (`CUBE_HUE_RANGE`) |
 | Trash can | Position | x 150–230 mm, y 50–150 mm | Implemented, every scene drawn (`TRASH_POSITION_RANGE`) |
-| Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size` |
+| Cube | Size tolerance | ±0.1 mm | Implemented, `RandomizationConfig.cube_size_offset` |
 | Trash can | Size, colour | ±5 mm, ±10° hue | Implemented, `RandomizationConfig.trash_size` / `trash_hue` |
 | Ground | Style | One of ten | Implemented, `RandomizationConfig.ground_style` |
 | Robot | Colour | ±10° hue | Implemented, `RandomizationConfig.robot_hue`; only fires when `PickCubeConfig.robot_color` is set |
@@ -427,7 +426,7 @@ switch between them in place.
 The bin's photograph is a grey detail map, so the bin's colour stays a scene
 parameter and its hue can still be randomized. The bin is a woven basket: the
 weave is what makes it read as a basket rather than a painted box, and its
-colour stays muted so it cannot be mistaken for the green distractor cube. The
+colour stays muted so it cannot be mistaken for the target cube. The
 bin stands upright — its rotation is written out when it is placed — and all
 four walls reach the same height, so the cube goes in from above.
 
