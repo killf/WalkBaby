@@ -351,7 +351,8 @@ def train(
             action=torch.as_tensor(action, device=device).unsqueeze(0),
             reward=pick_cube.subtask_reward(rewards, spec["reward"]),
             next_state=next_state,
-            # 只有真正的终止才截断自举：超时截断的下一状态仍然有价值。
+            # 只有真正的终止才打断自举（done=True）：超时截断的下一状态仍然有价值，
+            # critic 继续从它自举。
             done=terminated,
             truncated=truncated,
         )
@@ -424,7 +425,7 @@ def run(
                 if terminated or truncated:
                     break
             if terminated or truncated:
-                # 回合结束了：由调用方把状态恢复回去。
+                # 回合结束了：环境自己不复位，由这里（调用方）调 reset() 把状态恢复回去。
                 obs, _ = env.reset()
                 break
             task = encoder.embeddings[STAGES[min(index + 1, len(STAGES) - 1)]]

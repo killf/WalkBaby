@@ -44,7 +44,7 @@ REACH_CURRICULUM: tuple[tuple[float, float, float], ...] = (
 )
 """``(训练进度比例, 距离尺度, 角度尺度)``。
 
-够取有两个核：夹持点到立方体的距离，和钳口方向与立方体棱面法线的夹角。两个都要
+够取有两个核：夹持点到立方体距离上的核，和钳口方向与棱面法线夹角上的核。两个都要
 收紧到真正夹得住的精度，但一开始就那么紧的话，策略在离立方体还有十几厘米的地方就
 一分也拿不到，没法开始学。所以先宽后紧。
 
@@ -92,14 +92,19 @@ CUBE_HUE_RANGE = (0.0, 360.0)
 """立方体的色相取自整个圆周，策略没法只靠一种颜色。"""
 
 CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))
-"""抽取立方体中心的方框，单位米，在机械臂坐标系里。每个角落在夹持高度都够得着。"""
+"""抽取立方体中心的方框，单位米，世界坐标系（机械臂底座就坐在世界原点上，所以两
+个坐标系的数值相同）。每个角落在夹持高度都够得着。"""
 
 CUBE_YAW_RANGE = (-0.1, 0.1)
-"""抽取立方体朝向的范围，单位弧度。夹持对朝向很敏感：±10 度以内稳，±20 度有一半
-夹不住，所以这里只留 ±6 度。"""
+"""抽取立方体朝向的范围，单位弧度。
+
+夹持对朝向很敏感：钳口方向要落在立方体某个棱面法线的 25 度以内才稳得住，30 度起
+基本夹不住（实测 25 度以内 3/3 成功、30 度起 8/9 失败，见 docs/task-design/
+pick-cube.md 第 3.3 节）。所以这里只留 ±0.1 rad，也就是 ±6 度，余量很足。"""
 
 TRASH_POSITION_RANGE = ((0.15, 0.23), (0.05, 0.15))
-"""抽取垃圾桶中心的方框。它的 y 区间完全在立方体的后面，两者不会互相生成在对方身上。"""
+"""抽取垃圾桶中心的方框。它的 y 区间整个落在立方体的 +y 一侧，也就是离机械臂更远的
+那边，两者不会互相生成在对方身上。"""
 
 JOINT_VEL_CURRICULUM: tuple[tuple[int, float], ...] = (
     (0, 0.01),
@@ -324,9 +329,9 @@ class PickCubeEnv(gym.Env):
     def _face_skew(self) -> float:
         """钳口方向和立方体棱面法线的夹角，单位弧度。
 
-        钳口要对着立方体的某一面对着合。斜着压上去只会压到棱上：实测夹角超过 30 度
-        就有一半夹不住。立方体的面法线本来就是水平的，所以这一项顺带管住了"钳口要
-        横平"。
+        钳口要对着立方体的某一面合过去。斜着压上去只会压到棱上：实测夹角 25 度以内
+        3/3 夹得住，30 度起 8/9 夹不住。立方体的棱面法线本来就是水平的，所以这一项
+        顺带管住了"钳口要横平"。
         """
         direction = self._closing_direction()
         axes = self.data.xmat[self._target_body].reshape(3, 3)
@@ -555,8 +560,8 @@ class PickCubeEnv(gym.Env):
         position = self.data.qpos[self._joint_qpos]
         velocity = self.data.qvel[self._joint_dof]
         terms = {
-            # 夹持点到立方体距离上的高斯核，乘上钳口方向和棱面法线的夹角：够取是
-            # 两件事，少了哪一件都抓不住。两个核的尺度跟着课程表收紧。
+            # 夹持点到立方体距离上的高斯核，乘上钳口方向与棱面法线夹角上的高斯核：
+            # 够取是两件事，少了哪一件都抓不住。两个核的尺度跟着课程表收紧。
             "reach": float(
                 np.exp(-reach_error / self.reach_std**2) * np.exp(-(skew**2) / self.align_std**2)
             ),
@@ -566,7 +571,7 @@ class PickCubeEnv(gym.Env):
             "lift": float(min(1.0, height / LIFT_HEIGHT) * grasp),
             # 立方体到目标点的距离，以抓到为前提。
             "place": float(np.exp(-place_error / PLACE_STD**2) * grasp),
-            # 立方体算数进了垃圾桶时是 1.0。
+            # 立方体确实掉进垃圾桶时是 1.0。
             "success": 1.0 if self._inside_trash() else 0.0,
             # 相邻两步之间动作变化的平方和。
             "action_rate": -float(np.sum(np.square(self._action - self._previous_action))),

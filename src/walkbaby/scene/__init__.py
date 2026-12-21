@@ -199,7 +199,10 @@ def trash_width(model: mujoco.MjModel) -> float:
 
 
 def trash_top(model: mujoco.MjModel) -> float:
-    """垃圾桶桶沿的高度，按模型里的样子算。"""
+    """垃圾桶四壁上沿的高度，按模型里的样子算。
+
+    这是壁的上沿，不是桶口那圈凸边（rim）的顶面——那圈还要更高一点。判据用它。
+    """
     wall = id_of(model, mujoco.mjtObj.mjOBJ_GEOM, _trash_geom("wall_px"))
     return float(model.geom_pos[wall][2] + model.geom_size[wall][2])
 
