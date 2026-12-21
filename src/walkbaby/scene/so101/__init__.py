@@ -1,78 +1,55 @@
-"""The SO-101 arm.
+"""SO-101 机械臂。
 
-The model is MuJoCo Menagerie's "robotstudio_so101" (Apache-2.0), vendored
-unchanged in this directory together with its LICENSE. Its joint and actuator
-names are identical to LeRobot's "so101_follower", so no name translation is
-needed on deployment: the scene addresses the arm by the very names LeRobot
-drives.
+MuJoCo Menagerie 的 "robotstudio_so101"（Apache-2.0），连同它的 LICENSE 和网格一起
+放在这里。它的关节名和执行器名与 LeRobot 的 "so101_follower" 完全一致，所以场景用的
+就是 LeRobot 驱动的那套名字。
 
-The scene file includes the arm as "so101/so101_fragment.xml", a copy of the
-vendored model that scripts/generate_scene_fragments.py writes from it, so the
-arm cannot drift from the file it came from.
-
-Everything the task code needs to address the arm is here: the element names,
-the HOME pose and the joint and geom patterns. Nothing is addressed by index.
+场景把机械臂作为 "so101/so101_fragment.xml" 引入：它的 body、默认类和舵机，文件里
+不带任何路径——MuJoCo 找被引入文件的资产时会找错地方，所以网格和材质都放在场景文件
+里，fragment 是这条臂的来源。
 """
 
 import math
-from pathlib import Path
 
 import mujoco
-
-SO101_XML: Path = Path(__file__).parent / "so101.xml"
-assert SO101_XML.exists(), f"missing SO-101 model: {SO101_XML}"
-
-FRAGMENT_XML: Path = Path(__file__).parent / "so101_fragment.xml"
-"""The arm as the scene file includes it."""
+import numpy as np
 
 ##
-# Names. Selectors in observations, actions and rewards use these patterns;
-# nothing in the task code hard-codes a joint index.
+# 名字。观测、动作和奖励里的选择器都用这些模式，任务代码里不写死任何关节下标。
 ##
 
-ARM_JOINTS: tuple[str, ...] = (
+GRIPPER_JOINT = "gripper"
+ALL_JOINTS: tuple[str, ...] = (
     "shoulder_pan",
     "shoulder_lift",
     "elbow_flex",
     "wrist_flex",
     "wrist_roll",
+    GRIPPER_JOINT,
 )
-GRIPPER_JOINT = "gripper"
-ALL_JOINTS: tuple[str, ...] = (*ARM_JOINTS, GRIPPER_JOINT)
 
-# Site at the fingertips, used as the end-effector reference for reaching.
-GRASP_SITE = "gripperframe"
+# 夹持点：两片钳口垫中间，立方体该待的地方。够取和抓取都以它为准。
+PINCH_SITE = "pinch_point"
 
-# The scene's only camera: the wrist camera the policy looks through.
+# 两片钳口各自所在的 body。夹住立方体就是这两个 body 同时碰它，而且碰在两侧。
+FIXED_JAW_BODY = "gripper"
+MOVING_JAW_BODY = "moving_jaw_so101_v1"
+
+# 场景里唯一的相机：策略透过它看的腕部相机。
 WRIST_CAMERA = "wrist_cam"
 
-# Fingertip pads and tips: the geoms that actually touch the cube. The jaw
-# bodies (fixed_jaw_box1/2, moving_jaw_box1) are deliberately excluded.
-FINGERTIP_GEOMS = (
-    r"fixed_jaw_(box[3-7]|sph_tip[1-3])|moving_jaw_(box[2-3]|sph_tip[1-3])"
-)
-FIXED_TIP_GEOMS: tuple[str, ...] = (
-    "fixed_jaw_sph_tip1",
-    "fixed_jaw_sph_tip2",
-    "fixed_jaw_sph_tip3",
-)
-MOVING_TIP_GEOMS: tuple[str, ...] = (
-    "moving_jaw_sph_tip1",
-    "moving_jaw_sph_tip2",
-    "moving_jaw_sph_tip3",
-)
-# The gripper subtree: fixed jaw, moving jaw and the wrist camera mount.
-GRIPPER_BODY = "gripper"
+# 指尖处的 geom：真正碰到立方体的那些垫和球。钳口本体（fixed_jaw_box1/2、
+# moving_jaw_box1）是故意排除的。
+FINGERTIP_GEOMS = r"fixed_jaw_(box[3-7]|sph_tip[1-3])|moving_jaw_(box[2-3]|sph_tip[1-3])"
 
-# The body the whole arm hangs off, and the subtree the contact sensors watch.
+# 整条臂挂着的那个 body。
 ARM_BODY = "base"
 
 ##
-# Initial state. Arm folded above the floor with the gripper half open, so a
-# zero action holds a pose that can descend around the cube.
+# 初始状态。臂折在地面上方、夹爪半开，所以零动作守住的姿态能下降到立方体两边。
 ##
 
-GRIPPER_RANGE = (-0.1745329, 1.7453292)  # -10 deg .. +100 deg
+GRIPPER_RANGE = (-0.1745329, 1.7453292)  # -10 度 .. +100 度
 GRIPPER_MID = 0.5 * (GRIPPER_RANGE[0] + GRIPPER_RANGE[1])
 
 HOME_JOINT_POS: dict[str, float] = {
@@ -84,19 +61,19 @@ HOME_JOINT_POS: dict[str, float] = {
     "gripper": GRIPPER_MID,
 }
 
-##
-# Actuators. The model already declares one STS3215 position servo per joint
-# (kp=998.22, kv=2.731, forcerange +-2.94 N*m, frictionloss=0.052, armature=0.028).
-# The environment drives those servos directly, which keeps the simulation
-# identical to the validated grasp runs.
-#
-# A later fidelity upgrade would replace them with an explicit DC-motor model
-# seeded with BAM's STS3215 identification (kt=1.2753, R=2.7534, armature=0.0216,
-# Coulomb 0.0533, viscous 0.0282); it needs the real kit's supply voltage and
-# measured command delay first.
-##
 
-
-def get_spec():
-    """The arm's own spec, as it is vendored."""
-    return mujoco.MjSpec.from_file(str(SO101_XML))
+def ids(model: mujoco.MjModel) -> dict[str, np.ndarray]:
+    """机械臂在模型里的各个地址，每一个都是按名字找到的。"""
+    joints = np.array(
+        [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name) for name in ALL_JOINTS]
+    )
+    actuators = np.array(
+        [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, name) for name in ALL_JOINTS]
+    )
+    assert (joints >= 0).all() and (actuators >= 0).all(), "场景里没有这条机械臂"
+    return {
+        "joints": joints,
+        "qpos": model.jnt_qposadr[joints],
+        "dof": model.jnt_dofadr[joints],
+        "actuators": actuators,
+    }

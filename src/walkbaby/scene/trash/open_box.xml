@@ -1,18 +1,15 @@
 <worldbody>
-  <!-- The open_box trash can, maintained directly: the generator that used
-       to write this file is gone, so this file is the source now.
+  <!-- open_box 垃圾桶，直接维护：以前生成这个文件的生成器已经没了，所以这个文件现在
+       就是来源。
 
-       The trash can is a free rigid body, not a prop welded to the world: on
-       the real kit it is a light plastic basket that the gripper can shove
-       or tip over, and a policy trained against an immovable trash can
-       learns a force the hardware cannot deliver.
+       垃圾桶是一个自由刚体，不是焊在世界上的道具：真机上它是一个轻塑料筐，夹爪能
+       推它、能把它带倒，而对着一个推不动的垃圾桶训出来的策略，学到的力是硬件给不
+       出来的。
 
-       Its mass comes from the geoms' density, not from an explicit mass: the
-       walls are modelled as solid boxes, so 600 kg/m3 is an effective
-       density that stands for the hollow basket. It puts the basket at
-       63 g (1.0584e-4 m3 of wall volume), which is what a plastic basket
-       this size weighs. MuJoCo's default 1000 kg/m3 would make it 106 g of
-       solid acrylic. -->
+       它的质量来自 geom 的密度，不是显式写的质量：四壁按实心盒子建模，所以
+       600 kg/m3 是一个代表空心筐的有效密度。它让这个筐重 63 g（壁体积
+       1.0584e-4 m3），这正是一个这么大的塑料筐该有的重量。MuJoCo 默认的
+       1000 kg/m3 会把它变成 106 g 的实心亚克力。 -->
   <body name="trash" pos="0.19 0.07 0">
     <freejoint name="trash_joint"/>
     <geom name="trash_floor" type="box" size="0.049 0.049 0.002" pos="0 0 0.002" material="trash_surface" density="600" rgba="0.48 0.33 0.19 1" />

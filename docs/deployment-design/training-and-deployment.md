@@ -10,34 +10,35 @@ Annotation convention: **[confirmed]** backed by code, a file or a measurement; 
 
 | Item | Fact | Consequence |
 | --- | --- | --- |
-| Training stack | Plain MuJoCo (one simulation per environment) + PyTorch; PPO is implemented in this repository | No GPU physics backend is needed, and no training framework is pinned |
-| Development machine | Windows, Python 3.12, uv, AMD Radeon 8060S (gfx1151) | Trains locally: physics on the CPU, the policy network on the AMD GPU through ROCm torch |
-| Local throughput | **[open]** The batch physics is gone: there is one environment, and the rollout's batch axis is time (`--num-steps`, default 512). The throughput has to be re-measured | The wall-clock cost of a rollout is now dominated by the per-step simulation and rendering, not by the batch size |
-| Network update | **[open]** The update cost was measured on the batched stack; it has to be re-measured on the single environment | MIOpen's dense-convolution backward pass is pathologically slow on gfx1151; see [Task Design §4](../task-design/pick-cube.md) |
+| Training stack | Plain MuJoCo (one simulation per environment) + LeRobot's own RL stack: SAC, the Gaussian actor and the replay buffer | No GPU physics backend is needed, and the algorithm is not ours to maintain |
+| Development machine | Linux, Python 3.12, uv, one NVIDIA GPU | Trains locally: physics on the CPU, the policy network on the GPU through the cu128 torch build |
+| Local throughput | **[open]** The batch physics is gone: there is one environment, and the rollout's batch axis is time (`--steps`, default 100000). The throughput has to be re-measured | The wall-clock cost of a rollout is now dominated by the per-step simulation and rendering, not by the batch size |
+| Network update | **[open]** The update cost was measured on the batched stack; it has to be re-measured on the single environment | The convolution backward pass is the cost; see [Task Design §4](../task-design/pick-cube.md) |
 | Rendering | `MUJOCO_GL=glfw` on Windows (the only backend the wheels ship there), `egl` or `osmesa` on Linux | The camera observation needs a GL context; `render=False` skips it for CPU-only tests |
 | NVIDIA machines | The `cuda` extra installs the cu128 torch build | Cluster training works the same way; nothing in the task code is vendor-specific |
 
 ### 1.2 Division of work
 
-**[confirmed]** The development machine does everything: model validation, CPU invariants, smoke tests, full training runs, replay and ONNX export. The cluster is an option for longer runs, not a requirement.
+**[confirmed]** The development machine does everything: model validation, the smoke test, full training runs, replay and ONNX export. The cluster is an option for longer runs, not a requirement.
 
 ## 2. Dependencies and versions
 
-**[confirmed]** The runtime dependencies are `mujoco`, `numpy`, `opencv-python-headless` and `gymnasium`; PyTorch is an extra because its wheels are published per hardware stack. Everything else that a training framework would normally bring — the PPO implementation, the observation normalizer, the encoder, the CLI, the logger — lives in `src/walkbaby/`.
+**[confirmed]** The runtime dependencies are `mujoco`, `numpy` and `gymnasium`; PyTorch is an extra because its wheels are published per hardware stack. What a training framework would normally bring — the SAC algorithm, the Gaussian actor, the replay buffer — comes from `lerobot.rl`; what is ours is the sub-task split, the CLIP text encoder, the scene's Gymnasium glue and the logger, all in `src/walkbaby/train.py`.
 
 | Package | Version | Note |
 | --- | --- | --- |
 | `mujoco` | ≥ 4.1 | One simulation per environment, stepped at 30 Hz |
 | `numpy` | ≥ 2.5 | The environment step and the observations are NumPy |
-| `opencv-python-headless` | ≥ 5.1 | Writes the replay frames; headless, the cluster has no GUI |
 | `gymnasium` | ≥ 1.4 | The environment API; the `mujoco` extra brings the physics |
-| `torch` | 2.14.0+rocm10.2.0 (`rocm`), cu128 build (`cuda`) | From the AMD ROCm index for gfx1151, resp. the PyTorch cu128 index |
+| `torch` | cu128 build (`cuda` extra) | From the PyTorch cu128 index |
+| `lerobot` | 0.7.1 | Optional `lerobot` extra: LeRobot's own RL stack (SAC, the Gaussian actor, the replay buffer) |
+| `transformers` | ≥ 5.22.0 | Optional `lerobot` extra: the CLIP text encoder the sub-task instruction is encoded with |
 | `onnx` | ≥ 1.16.0 | Optional `export` extra, needed only to write a policy file |
 | Python | ≥ 3.12, < 3.13 | |
 
-The accelerator is an **extra**, because torch is published per hardware stack and the two stacks cannot be installed side by side: `uv sync --extra cuda` for the NVIDIA build, `uv sync --extra rocm` for the local AMD build. One `uv.lock` carries both.
+The accelerator is an **extra**, because torch is published per hardware stack and only the training needs it: `uv sync --extra cuda` installs the cu128 build. The `lerobot` extra adds LeRobot's RL stack on top of it.
 
-`pyproject.toml` lists `torch` and the ROCm runtime packages as **direct** dependencies of the extras: uv applies `[tool.uv.sources]` index bindings to direct dependencies only, so the cu128 and AMD index bindings have to live there.
+`pyproject.toml` lists `torch` and `torchvision` as **direct** dependencies of the `cuda` extra: uv applies `[tool.uv.sources]` index bindings to direct dependencies only, so the cu128 index binding has to live there.
 
 `better-actuator-models` is not a dependency; see [Task Design §2.4](../task-design/pick-cube.md).
 
@@ -61,7 +62,7 @@ The accelerator is an **extra**, because torch is published per hardware stack a
 | Layers | BuildKit cache mount for `uv`, dependencies synced before the source is copied | Source edits do not invalidate the dependency layer |
 | User | Non-root, uid 1000 | Matches the volume permissions on cluster nodes |
 | Entrypoint | `uv run --frozen --no-sync` | Never re-resolves dependencies at run time |
-| Command | `list-envs` | A cheap health check that the task registry loads |
+| Command | `python -m walkbaby.train --help` | A cheap health check that the training module loads |
 
 **Unverified**: the image has not been built or run since the migration away from the previous training stack.
 
@@ -79,7 +80,7 @@ The manifest is the single source of truth; there is no submit script and no tem
 
 | Item | Value | Reason |
 | --- | --- | --- |
-| Args | `train WalkBaby-PickCube-ArmOnly --max-iterations 3000` | The CLI flags of §5 |
+| Args | `python -m walkbaby.train train --out /app/logs/rl --dr` | The commands of §5 |
 | GPU | `nvidia.com/gpu: "1"` in both `requests` and `limits` | The virtual node requires equal values |
 | Resources | 4 CPU / 8Gi / 20Gi ephemeral, requests equal to limits | The platform sizes and bills the instance from the requests |
 | Logs | A `walkbaby-logs` PVC mounted at `/app/logs` | Checkpoints and `progress.csv` survive the pod |
@@ -91,23 +92,24 @@ The manifest is the single source of truth; there is no submit script and no tem
 
 | Command | Purpose |
 | --- | --- |
-| `uv sync --extra rocm` | Create the environment with the AMD build |
-| `uv sync --extra cuda` | Same, with the NVIDIA build |
-| `uv sync --extra rocm --extra export` | Adds `onnx` for the export step |
-| `uv run --extra rocm list-envs` | Print the registered task ids |
-| `uv run --extra rocm --with pytest pytest tests/` | CPU invariants: task, model, scene assembly |
-| `uv run --extra rocm train <TASK> --max-iterations 5 --num-steps 8` | Smoke test: shapes, NaN, reward terms computable |
-| `uv run --extra rocm train <TASK>` | Full training |
-| `uv run --extra rocm train <TASK> --dr` | Same, with the domain randomization of [Task Design §9](../task-design/pick-cube.md) switched on |
-| `uv run --extra rocm train <TASK> --checkpoint model_XXXX.pt --resume` | Resume from a checkpoint |
-| `uv run --extra rocm play <TASK> --checkpoint logs/walkbaby_pick_cube/model_XXXX.pt` | Replay a trained policy and write the wrist frames as PNGs |
-| `uv run --extra rocm --extra export train <TASK> --checkpoint model_XXXX.pt --max-iterations 0 --export-onnx policy.onnx` | Export the actor of a checkpoint to ONNX, normalizer baked in |
+| `uv sync --extra cuda --extra lerobot` | Create the environment: physics, the cu128 torch build and LeRobot's RL stack |
+| `uv sync --extra cuda --extra lerobot --extra export` | Adds `onnx` for the export step |
+| `uv run --extra cuda --extra lerobot --with pytest pytest tests/ -q` | The smoke test: the scene, the task, the policy, the log |
+| `MUJOCO_GL=egl uv run --extra cuda --extra lerobot python -m walkbaby.train train --steps 60 --device cpu` | Smoke test: shapes, NaN, reward terms computable |
+| `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl` | Full training: one policy through all four stages |
+| `uv run --extra cuda --extra lerobot python -m walkbaby.train train --out logs/rl --dr` | Same, with the domain randomization of [Task Design §9](../task-design/pick-cube.md) switched on |
+| `uv run --extra cuda --extra lerobot python -m walkbaby.train play --out logs/rl --episodes 10` | Replay the trained policy and count how many stages it finishes |
 
 `uv run` re-syncs the environment, so it has to repeat the extra: without it the accelerator build is uninstalled and replaced by a CPU-only torch.
 
-Task id for the first release: `WalkBaby-PickCube-ArmOnly`. `WalkBaby-PickCube-LeKiwi` is designed, not registered.
+The environment's id is the gym id `gym_walkbaby/pick_cube`; the training module
+builds it through LeRobot's `EnvConfig`, so the id is written down once, in
+`src/walkbaby/tasks/pick_cube.py`.
 
-Training writes `logs/walkbaby_pick_cube/progress.csv` and `model_<iteration>.pt` next to it; nothing is sent anywhere. Export is explicit: a checkpoint does **not** get a sibling ONNX file on its own, and a hand-converted checkpoint would lose the normalizer.
+Training writes `logs/rl/progress.csv` and the policy
+(`model.safetensors` plus `config.json`) next to it; nothing is sent anywhere.
+Export is not implemented yet: when it is, it has to be explicit, and the
+normalizer must be baked into the graph.
 
 ## 6. Real-robot interface
 
@@ -127,15 +129,75 @@ This round fixes the interface only; the runtime is not implemented.
 
 ### 6.2 The observation and action contract
 
-**[confirmed]** The exported ONNX graph takes exactly two inputs and emits one output:
+**[confirmed]** The policy takes exactly three inputs and emits one output:
 
 | Tensor | Shape | Content |
 | --- | --- | --- |
-| `state` | (batch, 18) | Joint position relative to HOME (6), joint velocity (6), **previous action** (6) |
+| `state` | (batch, 24) | Joint position relative to HOME (6), joint velocity (6), **previous action** (6), **end-effector pose** (6) |
 | `image` | (batch, 128, 96, 3) | Wrist camera, raw `[0, 255]` |
-| `action` | (batch, 6) | The policy output `a`; the joint target is `HOME + 0.5 · a` |
+| `instruction` | (batch, 512) | The CLIP text embedding of the sub-task's prompt |
+| `action` | (batch, 6) | The policy output `a`, one number per joint, each in `[-1, 1]` |
 
-Three consequences for the adapter: the previous action is the previous **commanded** `a`, not the measured joint position; the image is neither scaled nor normalized on the deployment side, because both live inside the graph; and the `HOME + 0.5 · a` mapping must be applied before `send_action`.
+**[confirmed]** The action is **normalized per joint**, not in radians: `0` is the
+joint's HOME pose, `+1` is that joint's upper limit, `-1` its lower limit. The
+joint target is therefore
+
+```
+target_j = HOME_j + a_j · (limit_j − HOME_j)      for a_j ≥ 0
+target_j = HOME_j + a_j · (HOME_j − limit_j)      for a_j < 0
+```
+
+clipped to the joint's limits. This is the same rule the environment applies
+(`PickCubeEnv._targets`), and the deployment side must apply it before
+`send_action`: the motor units the driver expects are the joint target, not
+`a`.
+
+**[confirmed]** The target is then **rate-limited to 0.05 rad per joint per
+control step** from the measured position. This is not the adapter's rule, it
+is the driver's: `so_follower.send_action` clamps every motor's goal to
+`max_relative_target` from the present position (`ensure_safe_goal_position`),
+and the environment copies that rule (`MAX_RELATIVE_TARGET`). The driver must
+therefore be configured with the same value, in the units it uses:
+
+```python
+SO101FollowerConfig(max_relative_target=2.86)   # degrees, == 0.05 rad
+```
+
+If the driver is left at its default (`None`, no clamp) the arm will follow a
+trajectory the policy was never trained on, and the first command after a
+reset will ask for a jump the servos cannot deliver.
+
+**[confirmed]** The end-effector pose in `state` is the pinch point's world
+position (3) and the jaw closing direction (3). The deployment side computes it
+from the measured joints — LeRobot ships the processor
+(`forward_kinematics_joints_to_ee_observation`) — and it must match the
+simulation's definition: the site `pinch_point` in the scene and the gripper
+body's x axis.
+
+**Why per joint and not one scale.** The arm's joints have 100°+ of travel and
+the gripper 110°, and the task needs all of it: with a single scale of
+0.5 rad everywhere the gripper stopped at 38 mm — too wide to pinch the cube —
+and 7 of 12 sampled cube positions were out of the arm's reach entirely. The
+gripper's travel in particular is not negotiable: it has to close onto the
+cube's width, and the cube is 20 mm.
+
+Four consequences for the adapter: the previous action is the previous
+**commanded** `a`, not the measured joint position; the image is neither scaled
+nor normalized on the deployment side, because both live inside the graph; the
+instruction embedding is a constant of the sub-task, computed once from the same
+prompt; and the per-joint mapping above must be applied before `send_action`.
+
+**[confirmed]** The exported graph takes **three** inputs and no more: `state`,
+`image` and the instruction embedding. The training run additionally carries a
+privileged vector — the cube's position — that only the critic's encoder reads
+(`observation.privileged`). It must not become an input of the graph: the real
+robot has no idea where the cube is, and a graph that asks for it cannot run.
+The actor's encoder ignores that key, so tracing the actor alone does not
+produce it, but the export must assert it. The checkpoint also carries the
+critic's encoder weights, which the deployed policy does not need and the
+export must drop. Loading such a checkpoint therefore prints an "unexpected
+key" warning for the critic's privileged branch — that is expected, not a
+failure.
 
 ### 6.3 Base kinematics
 
@@ -158,10 +220,10 @@ The arm's zero pose and direction come from the real kit's calibration file; the
 | Scenario | Behaviour |
 | --- | --- |
 | Smoke test fails | Do not launch a long run; fix the configuration first |
-| Training produces NaN | The `nan` termination catches it and the cause is counted in `progress.csv`; resume from the previous checkpoint |
+| Training produces NaN | The `nan` end condition stops the episode and shows up in `info["causes"]`; the next episode starts from a fresh scene |
 | A penalty term goes positive | The reward sign convention is broken ([Task Design §2.5](../task-design/pick-cube.md)); stop and fix the task's reward methods, do not tune weights |
-| A run "fails" | Evaluate the actual checkpoint with `play` and look at the frames before changing rewards |
-| Export | Explicit, with `--export-onnx`; never hand-convert a checkpoint, because the normalizer would be lost and the deployed observations would go unnormalized |
+| A run "fails" | Evaluate the actual checkpoint with `play` before changing rewards |
+| Export | Not implemented yet; when it is, the normalizer and the `/255` scaling have to be baked into the graph, and a checkpoint must never be hand-converted |
 | Image build fails on the cluster | Compare the cluster's driver version against the image's CUDA base before changing the base image |
 
 ## 8. Open items

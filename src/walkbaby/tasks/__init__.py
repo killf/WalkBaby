@@ -1,28 +1,5 @@
-"""Task registry.
+"""任务层：一个任务一个模块，模块里是它描述的环境。
 
-``list-envs`` and the training entry points resolve a task id through
-:func:`make_env`, so adding a task means adding one entry here.
+``walkbaby.tasks.pick_cube`` 装着拾取立方体任务：环境、奖励和随机化。环境注册为
+``gym_walkbaby/pick_cube``，LeRobot 的每个入口都用这个 id 把它建出来。
 """
-
-from __future__ import annotations
-
-from typing import Callable
-
-from walkbaby.tasks.pick_cube import PickCubeEnv
-
-TASK_ID = "WalkBaby-PickCube-ArmOnly"
-
-_TASKS: dict[str, Callable[..., PickCubeEnv]] = {
-    TASK_ID: PickCubeEnv,
-}
-
-
-def task_ids() -> tuple[str, ...]:
-    """Every registered task id."""
-    return tuple(_TASKS)
-
-
-def make_env(task_id: str, **kwargs) -> PickCubeEnv:
-    """Build one task's environment."""
-    assert task_id in _TASKS, f"unknown task {task_id!r}; known: {task_ids()}"
-    return _TASKS[task_id](**kwargs)

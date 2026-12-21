@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# WalkBaby training image: MuJoCo + PyTorch PPO on a single NVIDIA GPU.
+# WalkBaby training image: MuJoCo + LeRobot's RL stack on a single NVIDIA GPU.
 #
 # Build (from the repo root):
 #   docker build -t walkbaby:latest .
@@ -8,8 +8,8 @@
 # Run training on the host (single A10 or any CUDA GPU):
 #   docker run --rm --gpus '"device=0"' \
 #     -v "$PWD/logs:/app/logs" \
-#     walkbaby:latest train WalkBaby-PickCube-ArmOnly \
-#       --max-iterations 3000 --num-steps 512
+#     walkbaby:latest python -m walkbaby.train train \
+#       --out /app/logs/rl --dr
 #
 # Host requirements:
 #   - NVIDIA driver >= 525 (CUDA 12.x); 570+ recommended.
@@ -74,13 +74,13 @@ RUN userdel --remove ubuntu \
 # the source so code changes do not re-download the CUDA wheels.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-install-project --no-dev --extra cuda
+    uv sync --frozen --no-install-project --no-dev --extra cuda --extra lerobot
 
 # Application layer.
 COPY src/ ./src/
 COPY README.md LICENSE ./
 RUN --mount=type=cache,target=/home/walkbaby/.cache/uv \
-    uv sync --frozen --no-dev --extra cuda
+    uv sync --frozen --no-dev --extra cuda --extra lerobot
 
 USER walkbaby
 ENV HOME=/home/walkbaby
@@ -88,4 +88,4 @@ ENV HOME=/home/walkbaby
 # `uv run --frozen --no-sync` uses the venv baked into the image and never
 # touches the network or the lockfile at run time.
 ENTRYPOINT ["uv", "run", "--frozen", "--no-sync"]
-CMD ["list-envs"]
+CMD ["python", "-m", "walkbaby.train", "--help"]
