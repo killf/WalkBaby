@@ -13,7 +13,17 @@ from walkbaby.scene.so101 import ARM_BODY
 
 SCENE_XML: Path = Path(__file__).parent / "pick_cube.xml"  # 场景本身。MuJoCo 可以单独加载它。
 
-COLORS = ("red", "green", "blue", "yellow")
+COLORS = ("red", "green", "blue", "white")
+"""指令里能说的四种颜色。"""
+
+CUBE_RGBA: dict[str, RGBA] = {
+    "red": (0.95, 0.07, 0.06, 1.0),
+    "green": (0.06, 0.85, 0.14, 1.0),
+    "blue": (0.06, 0.18, 0.95, 1.0),
+    "white": (1.0, 1.0, 1.0, 1.0),
+}
+"""四种颜色的外观。"""
+
 TRASH_BODY = "trash"
 TRASH_JOINT = "trash_joint"
 GROUND_GEOM = "ground_floor"
@@ -38,7 +48,7 @@ STYLES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class CubeSpec:
-    """四种颜色共用尺寸和质量，颜色在场景 XML 中定义。"""
+    """四种颜色共用尺寸和质量。"""
 
     size: float = 0.020
     """边长，单位米。20 mm 是这只夹爪能稳夹的尺寸：实测小于它会被挤掉，大于它就

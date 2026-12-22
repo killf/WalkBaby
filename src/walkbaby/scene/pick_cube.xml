@@ -1,20 +1,5 @@
 <mujoco model="walkbaby_pick_cube">
-  <!-- 拾取立方体任务跑的场景。
-
-       任务依赖的一切都在这个文件里：求解器选项、机械臂、地面、立方体、垃圾桶、灯光
-       和接触传感器。MuJoCo 自己就能加载它：
-
-           import mujoco
-           model = mujoco.MjModel.from_xml_path("src/walkbaby/scene/pick_cube.xml")
-
-       机械臂和垃圾桶来自被引入的文件，所以这个文件保持可读：so101/so101_fragment.xml
-       装着机械臂的 body、默认类和舵机，trash/open_box.xml 装着垃圾桶。 -->
-
   <compiler angle="radian"/>
-
-  <!-- 每个物理步 1/240 秒：策略跑在 30 Hz 上，这是 LeRobot 的驱动跟得上的速率。 -->
-  <option timestep="0.004166666666666667" iterations="10" ls_iterations="20"
-            impratio="10" cone="elliptic" integrator="implicitfast"/>
 
   <visual>
     <headlight ambient="0.25 0.25 0.25"/>
@@ -29,9 +14,6 @@
   </default>
 
   <asset>
-    <!-- 机械臂的网格和材质。它们在这里而不在被引入的文件里，因为场景按相对路径加载时，
-         MuJoCo 找被引入文件的资产会找错地方。 -->
-
     <!-- 机械臂资产开始 -->
       <mesh file="so101/assets/waveshare_mounting_plate_so101_v2.stl" />
       <mesh file="so101/assets/sts3215_03a_v1.stl" />
@@ -109,22 +91,11 @@
     <!-- 整个场景站着的地面。照片本身带颜色，所以 geom 不再染色。 -->
     <geom name="ground_floor" type="plane" size="8 8 1" material="ground_concrete" rgba="1 1 1 1"/>
 
-    <!-- 同形同重，指令决定目标；每次抽场景重新分配位置。 -->
-    <body name="cube_red" pos="0.15 -0.07 0.010">
-      <freejoint name="cube_red_joint"/>
-      <geom name="cube_red_geom" class="task_cube" rgba="0.95 0.07 0.06 1"/>
-    </body>
-    <body name="cube_green" pos="0.2 -0.07 0.010">
-      <freejoint name="cube_green_joint"/>
-      <geom name="cube_green_geom" class="task_cube" rgba="0.06 0.85 0.14 1"/>
-    </body>
-    <body name="cube_blue" pos="0.15 -0.13 0.010">
-      <freejoint name="cube_blue_joint"/>
-      <geom name="cube_blue_geom" class="task_cube" rgba="0.06 0.18 0.95 1"/>
-    </body>
-    <body name="cube_yellow" pos="0.2 -0.13 0.010">
-      <freejoint name="cube_yellow_joint"/>
-      <geom name="cube_yellow_geom" class="task_cube" rgba="0.98 0.87 0.04 1"/>
+    <!-- 一个立方体。指令要的四种颜色，需要的时候由脚本动态拼出来，所以这里只放一个。
+         同形同重，指令决定目标；每次抽场景重新分配位置。 -->
+    <body name="cube" pos="0.15 -0.07 0.010">
+      <freejoint name="cube_joint"/>
+      <geom name="cube_geom" class="task_cube" rgba="1 1 1 1"/>
     </body>
 
     <!-- 立方体要投进去的垃圾桶。它站得笔直，正面朝着机械臂，场景里只有这一个垃圾桶。

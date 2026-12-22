@@ -44,7 +44,7 @@ class WalkBabyEnvConfig(EnvConfig):
     """拾取立方体的环境，在 LeRobot 的工具看来是这样。"""
 
     task: str | None = task.TASK_NAME
-    fps: int = 30
+    fps: int = 20
 
 
 @torch.no_grad()
