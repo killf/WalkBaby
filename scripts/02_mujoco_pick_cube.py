@@ -30,15 +30,22 @@ def interact():
 
 
 def render(width=640, height=480, fps=25):
+    # 定义视频输出
     video_writer = cv2.VideoWriter("test.mp4", 1983148141, fps, (width, height))
     if not video_writer.isOpened():
         raise RuntimeError("无法写入视频")
 
+    # 定义自由相机
+    cam = mujoco.MjvCamera()
+    cam.lookat[:] = (0.2, 0.1, 0)
+    cam.distance = 0.9
+
+    # 开始仿真
     n = int(1 / m.opt.timestep / fps)
     with mujoco.Renderer(m, height=height, width=width) as r:
         for _ in range(fps * 5):
             mujoco.mj_step(m, d, n)
-            r.update_scene(d)
+            r.update_scene(d, camera=cam)
             video_writer.write(cv2.cvtColor(r.render(), cv2.COLOR_RGB2BGR))
     video_writer.release()
 
