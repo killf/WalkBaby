@@ -114,9 +114,6 @@
                                 <geom name="fixed_jaw_box7" class="collision_gripper" type="box" size="0.001 0.01 0.008" pos="-0.0143 0 -0.053"/>
                                 <!-- 坐标系 gripperframe -->
                                 <site group="3" name="gripperframe" pos="0.012 -0.000218 -0.098127" quat="1 0 1 0"/>
-                                <!-- 夹持点：两片钳口垫中间，立方体该待的地方。
-                                     gripperframe 在闭合方向上偏了 12 mm，瞄准它会夹不住。 -->
-                                <site name="pinch_point" pos="0 0 -0.098"/>
                                 <!-- 相机支架 -->
                                 <body name="camera_mount">
                                     <camera name="wrist_cam" mode="fixed" pos="-0.00296 0.05436 -0.05310" quat="0.958280 -0.285792 -0.001556 0.004547" fovy="61"/>

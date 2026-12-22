@@ -7,7 +7,7 @@ env = PickCubeEnv()
 
 # Reset the environment to generate the first observation
 observation, info = env.reset(seed=42)
-cv2.imwrite("test.png", observation["pixels"]["wrist_cam"])
+cv2.imwrite("test.png", cv2.cvtColor(observation["pixels"]["wrist_cam"], cv2.COLOR_RGB2BGR))
 
 # for _ in range(1000):
 #     # this is where you would insert your policy
