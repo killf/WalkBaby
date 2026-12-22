@@ -48,14 +48,7 @@ CAUSES = ("success", "cube_dropped", "ee_workspace_collision", "nan")  # ``info[
 
 EPISODE_LENGTH_S = 10.0
 
-CUBE_POSITION_RANGE = ((0.13, 0.22), (-0.16, -0.03))  # 抽取立方体中心的方框，单位米，世界系。
-
-CUBE_YAW_RANGE = (-0.1, 0.1)  # ±0.1 rad。钳口方向要落在棱面法线的 25 度以内才夹得住。
-
-TRASH_POSITION_RANGE = ((0.15, 0.23), (0.05, 0.15))  # 垃圾桶在立方体的 +y 一侧，两者不重叠。
-
 FINGERTIP_FRICTION_RANGES = {0: ("uniform", 0.3, 1.5), 1: ("log_uniform", 1e-4, 2e-2), 2: ("log_uniform", 1e-5, 5e-3)}
-"""指尖 geom 的滑动、旋转和滚动摩擦。"""
 
 
 @dataclass(frozen=True)
@@ -65,9 +58,9 @@ class RandomizationConfig:
     范围取自 docs/task-design/pick-cube.md 第 9 节。
     """
 
-    cube_position: tuple[tuple[float, float], tuple[float, float]] = CUBE_POSITION_RANGE
-    cube_yaw: tuple[float, float] = CUBE_YAW_RANGE
-    trash_position: tuple[tuple[float, float], tuple[float, float]] = TRASH_POSITION_RANGE
+    cube_position = [(0.13, 0.22), (-0.16, -0.03)]
+    cube_yaw = (-0.1, 0.1)
+    trash_position: tuple[tuple[float, float], tuple[float, float]] = [(0.15, 0.23), (0.05, 0.15)]
     cube_size_offset: tuple[float, float] = (-0.0001, 0.0001)
     trash_size: tuple[float, float] = (0.085, 0.095)
     trash_hue: tuple[float, float] = (-10.0, 10.0)
