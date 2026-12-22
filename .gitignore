@@ -28,3 +28,4 @@ logs/
 
 # Editor state
 .idea/
+test.*

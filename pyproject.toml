@@ -11,12 +11,11 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  # Physics (one MuJoCo simulation per environment) and arrays. The
-  # training stack is PyTorch, which is an extra because its wheels are
-  # published per hardware stack.
-  "mujoco>=4.2",
-  "numpy>=2.5",
-  "gymnasium[mujoco]>=1.4"
+    "mujoco>=4.2",
+    "numpy>=2.5",
+    "gymnasium[mujoco]>=1.4",
+    "python-dotenv>=1.2",
+    "opencv-python>=5.1",
 ]
 
 [project.optional-dependencies]
@@ -25,31 +24,31 @@ dependencies = [
 #
 # NVIDIA: CUDA 12.8 torch, used when a CUDA GPU is available.
 cuda = [
-  # Direct dependencies on purpose: uv applies [tool.uv.sources] to DIRECT
-  # dependencies only, so the index bindings have to live here.
-  "torch>=2.7.0",
-  "torchvision>=0.22.0,<0.30.0",
+    # Direct dependencies on purpose: uv applies [tool.uv.sources] to DIRECT
+    # dependencies only, so the index bindings have to live here.
+    "torch>=2.7.0",
+    "torchvision>=0.22.0,<0.30.0",
 ]
 # Training with LeRobot's own RL stack: SAC, the Gaussian actor and the replay
 # buffer all come from there, so only the glue is ours.
 lerobot = [
-  # The `dataset` extra is not optional in practice: lerobot.rl imports
-  # LeRobotDataset to build the offline half of the replay buffer.
-  "lerobot[dataset]==0.7.1",
-  # The CLIP text encoder that turns a sub-task instruction into the vector the
-  # policy is conditioned on.
-  "transformers>=5.22.0,<5.23.0",
+    # The `dataset` extra is not optional in practice: lerobot.rl imports
+    # LeRobotDataset to build the offline half of the replay buffer.
+    "lerobot[dataset]==0.7.1",
+    # The CLIP text encoder that turns a sub-task instruction into the vector the
+    # policy is conditioned on.
+    "transformers>=5.22.0,<5.23.0",
 ]
 # Exporting a trained policy to ONNX. Not needed for training; the deployment
 # side loads the ONNX file, so this stays optional.
 export = [
-  "onnx>=1.16.0",
+    "onnx>=1.16.0",
 ]
 
 [dependency-groups]
 dev = [
-  "pytest>=8.0.0",
-  "ruff>=0.16.1",
+    "pytest>=8.0.0",
+    "ruff>=0.16.1",
 ]
 
 [tool.uv]

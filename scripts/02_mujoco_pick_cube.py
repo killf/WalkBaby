@@ -1,7 +1,12 @@
-import mujoco.viewer
-import mujoco
-import time
 import os
+import time
+
+import mujoco
+import mujoco.viewer
+
+from walkbaby.mujoco_log import configure_log
+
+configure_log()
 
 xml_file = os.path.abspath(os.path.join(__file__, "../../src/walkbaby/scene/pick_cube.xml"))
 
