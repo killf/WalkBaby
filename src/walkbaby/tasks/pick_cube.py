@@ -53,14 +53,11 @@ FINGERTIP_FRICTION_RANGES = {0: ("uniform", 0.3, 1.5), 1: ("log_uniform", 1e-4, 
 
 @dataclass(frozen=True)
 class RandomizationConfig:
-    """场景最多能漂多远。域随机化一直开着，这里是各项的范围。
+    """场景最多能漂多远。域随机化一直开着，这里是各项的范围。"""
 
-    范围取自 docs/task-design/pick-cube.md 第 9 节。
-    """
-
-    cube_position = [(0.13, 0.22), (-0.16, -0.03)]
-    cube_yaw = (-0.1, 0.1)
-    trash_position: tuple[tuple[float, float], tuple[float, float]] = [(0.15, 0.23), (0.05, 0.15)]
+    cube_position: tuple[tuple[float, float], tuple[float, float]] = ((0.13, 0.22), (-0.16, -0.03))
+    cube_yaw: tuple[float, float] = (-0.1, 0.1)
+    trash_position: tuple[tuple[float, float], tuple[float, float]] = ((0.15, 0.23), (0.05, 0.15))
     cube_size_offset: tuple[float, float] = (-0.0001, 0.0001)
     trash_size: tuple[float, float] = (0.085, 0.095)
     trash_hue: tuple[float, float] = (-10.0, 10.0)

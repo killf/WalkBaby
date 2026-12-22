@@ -13,10 +13,8 @@ the trash can beside it. The cube's colour and position are redrawn whenever a
 scene is drawn, so a state-only policy cannot solve it — the camera is
 load-bearing, not decoration.
 
-The design lives in [docs/](docs/): [task design](docs/task-design/pick-cube.md),
-[project structure](docs/project-structure.md), [runtime and
-deployment](docs/deployment-design/training-and-deployment.md). This file is the
-contract: the rules below are the ones that break the policy when they break.
+This file is the contract: the rules below are the ones that break the policy
+when they break.
 
 ## Commands
 
@@ -187,8 +185,8 @@ The scene itself is one file, `scene/pick_cube.xml`: the arm, the floor, the
 cube, the trash can, the lights, the sensors and every solver option. The
 environment loads it and randomizes it in place — `PickCubeConfig` says what
 one particular run wants from that scene, `RandomizationConfig` (in the task)
-says how far it may drift. The parameters and their ranges are in
-[task design §9](docs/task-design/pick-cube.md).
+says how far it may drift. The parameters and their ranges are the fields of
+`RandomizationConfig`.
 
 A scene is drawn when the environment is created and again at each episode
 boundary of a training run. A reset replays the scene that is already in the
@@ -287,8 +285,7 @@ the violation.
   this repository's scene: a 20 mm cube is pinched by the flat pads 8 times out
   of 9 and is carried; 30 mm is pinched by an edge and drops as soon as the arm
   rises; under 20 mm the jaws close past the cube and squeeze it out. The smoke
-  test measures the clearance and pins the grasp
-  ([§3.3](docs/task-design/pick-cube.md)).
+  test measures the clearance and pins the grasp.
 - **The pinch point is a site, and the grip means opposed normals.** The
   `pinch_point` site is where the cube's centre has to be; the camera-facing
   `gripperframe` sits 12 mm off it along the closing direction, so aiming at
@@ -302,9 +299,9 @@ the violation.
 - **The arm model's own mass is the reference.** Menagerie says 0.485 kg for the
   arm links; the LeKiwi URDF claims 5.2 kg and is not used.
 - **Actuators are the model's own STS3215 servos** (the XML actuators, driven
-  directly), not a DC-motor model. The BAM-identified parameters are recorded in
-  [task design §2.4](docs/task-design/pick-cube.md) for a later fidelity
-  upgrade, which needs the real kit's supply voltage and measured command delay.
+  directly), not a DC-motor model. A later fidelity upgrade would use the
+  BAM-identified parameters, and it needs the real kit's supply voltage and
+  measured command delay.
 - **Keep `pyproject.toml` honest.** `torch` and `torchvision` must stay DIRECT
   dependencies with `[tool.uv.sources]` index bindings, because uv applies
   sources to direct dependencies only. Both point at the cu128 index.
