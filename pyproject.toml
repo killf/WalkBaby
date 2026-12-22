@@ -14,7 +14,7 @@ dependencies = [
   # Physics (one MuJoCo simulation per environment) and arrays. The
   # training stack is PyTorch, which is an extra because its wheels are
   # published per hardware stack.
-  "mujoco>=4.1",
+  "mujoco>=4.2",
   "numpy>=2.5",
   "gymnasium[mujoco]>=1.4"
 ]
