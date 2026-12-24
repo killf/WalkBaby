@@ -96,7 +96,23 @@ class PickCubeEnv(gym.Env):
         return {"qpos": self.d.qpos[:6], "qvel": self.d.qvel[:6]}
 
     def _layout(self, spec: mujoco.MjSpec):
-        """把立方体和垃圾桶摆到工作台上。"""
+        """把立方体和垃圾桶摆到工作台上。 工作空间：x的范围0.15~0.32，y的范围-0.2~0.2"""
+        # 1. 摆放垃圾桶
+        trash_body = spec.body("trash")
+        x = self.rng.uniform(0.15, 0.32)
+        y = self.rng.uniform(-0.2, 0.2)
+        trash_body.pos = (0.15, -0.1, 0)
+
+        # 垃圾桶的占位
+        sx, sy, _ = spec.geom("trash_floor").size
+        x1, x2 = x - sx / 2 - 0.01, x + sx / 2 + 0.01
+        y1, y2 = y - sy / 2 - 0.01, y + sy / 2 + 0.01
+
+        # 2. 摆放立方体
+        for cube in self.cubes:
+            cube_body = spec.body(cube)
+            print(cube_body)
+
         return spec
 
     def close(self):
