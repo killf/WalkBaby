@@ -112,8 +112,8 @@
                                 <geom name="fixed_jaw_box5" class="collision_gripper" type="box" size="0.001 0.005 0.006" pos="-0.0108 0 -0.0905"/>
                                 <geom name="fixed_jaw_box6" class="collision_gripper" type="box" size="0.001 0.009 0.008" pos="-0.0125 0 -0.0727"/>
                                 <geom name="fixed_jaw_box7" class="collision_gripper" type="box" size="0.001 0.01 0.008" pos="-0.0143 0 -0.053"/>
-                                <!-- 坐标系 gripperframe -->
-                                <site group="3" name="gripperframe" pos="0.012 -0.000218 -0.098127" quat="1 0 1 0"/>
+                                <!-- 坐标系 gripper_frame -->
+                                <site group="3" name="gripper_frame" pos="0.012 -0.000218 -0.098127" quat="1 0 1 0"/>
                                 <!-- 相机支架 -->
                                 <body name="camera_mount">
                                     <camera name="wrist_cam" mode="fixed" pos="-0.00296 0.05436 -0.05310" quat="0.958280 -0.285792 -0.001556 0.004547" fovy="61"/>

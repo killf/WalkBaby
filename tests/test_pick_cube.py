@@ -2,7 +2,7 @@ from itertools import combinations
 
 import numpy as np
 
-from walkbaby.tasks.pick_cube import PickCubeEnv
+from walkbaby.tasks.pick_cube import GraspCubeTask, PickCubeEnv
 
 
 def test_layout():
@@ -39,3 +39,30 @@ def test_layout():
         assert np.all(xy + radii[:, None] <= [0.32, 0.2])
         for i, j in combinations(range(len(positions)), 2):
             assert np.linalg.norm(xy[i] - xy[j]) >= radii[i] + radii[j] + 0.01
+
+
+def test_grasp_cube_initialize(monkeypatch):
+    # 只验证运动学，测试环境无需 OpenGL。
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    for color in ("red", None):
+        env = GraspCubeTask(target_color=color)
+        for seed in (1, 4, 11):
+            env.reset(seed=seed)
+            if color:
+                assert env.target_color == "red_cube"
+            target = env.d.body(env.target_color).xpos
+            fixed = env.d.geom("fixed_jaw_sph_tip1").xpos
+            moving = env.d.geom("moving_jaw_sph_tip1").xpos
+            offset = target - (fixed + moving) / 2
+            direction = env.d.site("gripperframe").xmat.reshape(3, 3)[:, 0]
+            np.testing.assert_allclose(offset, 0.03 * direction, atol=1e-5)
+            low, high = env.m.jnt_range[:6].T
+            assert np.all((low <= env.d.ctrl) & (env.d.ctrl <= high))
+            np.testing.assert_allclose(env.d.ctrl, env.d.qpos[:6])
+            assert env.d.joint("gripper").qpos[0] == env.m.joint("gripper").range[0]
+
+            camera = env.d.cam("wrist_cam")
+            x, y, z = (target - camera.xpos) @ camera.xmat.reshape(3, 3)
+            half_height = -z * np.tan(np.deg2rad(env.m.cam_fovy[0] / 2))
+            assert abs(y) < half_height
+            assert abs(x) < half_height * env.width / env.height

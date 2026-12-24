@@ -13,12 +13,14 @@ class PickCubeEnv(gym.Env):
     m: mujoco.MjModel
     d: mujoco.MjData
     r: mujoco.Renderer
+    target_color: str
 
-    def __init__(self, height=480, width=640):
+    def __init__(self, height=480, width=640, **kwargs):
         self.rng = np.random.Generator(np.random.get_bit_generator())
         self.height = height
         self.width = width
-        self.cubes = []
+        self.cubes: list[str] = []
+        self._fixed_color = (kwargs.get("target_color") or "").removesuffix("_cube")
 
         self.spec: mujoco.MjSpec = mujoco.MjSpec.from_file(str(SCENE_XML), {})
         self.action_space = gym.spaces.Box(-1, 1, (6,))
@@ -38,35 +40,38 @@ class PickCubeEnv(gym.Env):
         if seed is not None:
             self.rng = np.random.default_rng(seed)
 
-            # 1.2 随机地板的样式
-            ground_style = self.rng.choice(ground.GROUND_STYLES)
-            spec.geom(ground.GROUND_GEOM).material = ground_style
+        # 1.2 随机地板的样式
+        ground_style = self.rng.choice(ground.GROUND_STYLES)
+        spec.geom(ground.GROUND_GEOM).material = ground_style
 
-            # 1.3 随机立方体个数：1~4
-            n_cube = self.rng.choice([1, 2, 3, 4])
+        # 1.3 随机立方体个数：1~4
+        n_cube = self.rng.choice([1, 2, 3, 4])
 
-            # 1.4 随机立方体的颜色
-            cube_colors = self.rng.choice(list(CUBE_COLORS.keys()), n_cube, False)
+        # 1.4 随机立方体的颜色
+        cube_colors = self.rng.choice(list(CUBE_COLORS.keys()), n_cube, False)
 
-            # 1.5 删除默认立方体
-            spec.delete(spec.body("cube"))
+        if self._fixed_color and self._fixed_color not in cube_colors:
+            cube_colors[0] = self._fixed_color
 
-            # 1.6 添加立方体
-            cube_class = spec.find_default("task_cube")
-            for i, color in enumerate(cube_colors):
-                cube: mujoco.MjsBody = spec.worldbody.add_body(name=f"{color}_cube")
-                cube.add_freejoint(name=f"{color}_cube_joint")
-                cube.add_geom(cube_class, name=f"{color}_cube_geom", rgba=CUBE_COLORS[color])
-                self.cubes.append(f"{color}_cube")
+        # 1.5 删除默认立方体
+        spec.delete(spec.body("cube"))
 
-            # 1.7 调整 立方体 和 垃圾桶 的位置，保证不重叠且存在一定的间隙
-            spec = self._layout(spec)
-        else:
-            self.cubes = ["cube"]
+        # 1.6 添加立方体
+        cube_class = spec.find_default("task_cube")
+        for i, color in enumerate(cube_colors):
+            cube: mujoco.MjsBody = spec.worldbody.add_body(name=f"{color}_cube")
+            cube.add_freejoint(name=f"{color}_cube_joint")
+            cube.add_geom(cube_class, name=f"{color}_cube_geom", rgba=CUBE_COLORS[color])
+            self.cubes.append(f"{color}_cube")
 
-        # 1.2 编译场景
+        # 1.7 调整 立方体 和 垃圾桶 的位置，保证不重叠且存在一定的间隙
+        spec = self._layout(spec)
+
+        # 1.8 编译场景，初始化关节位置
         self.m = spec.compile(None)
         self.d = mujoco.MjData(self.m)
+        self.target_color = f"{self._fixed_color}_cube" if self._fixed_color else self.rng.choice(self.cubes)
+        self.initialize(spec=spec)
         self.r = mujoco.Renderer(self.m, height=self.height, width=self.width)
         mujoco.mj_forward(self.m, self.d)
 
@@ -123,6 +128,58 @@ class PickCubeEnv(gym.Env):
         """关闭"""
         self.r.close()
         del self.m, self.d, self.r
+
+    def initialize(self, *args, **kwargs) -> None:
+        """初始化"""
+        pass
+
+
+class FindCubeTask(PickCubeEnv):
+    """找到指定颜色的立方体，并将机械爪放到放到立方体的上方"""
+
+    def initialize(self, spec: mujoco.MjSpec, **kwargs):
+        """无需初始化，直接复用场景初始化即可"""
+
+
+class GraspCubeTask(PickCubeEnv):
+    """夹起指定颜色的立方体"""
+
+    def initialize(self, spec: mujoco.MjSpec, **kwargs):
+        """保持夹爪闭合，从斜上方对准目标立方体。"""
+        # 1. 转向目标，夹爪向下倾斜约 80°
+        target = spec.body(self.target_color).pos
+        x, y, _ = target - spec.body("shoulder").pos
+        q = self.d.qpos[:6]
+        q[:] = (-np.arctan2(y, x), -0.4, 0.5, 1.3, 0, self.m.joint("gripper").range[0])
+
+        # 2. 以闭合的两指尖中点为起点，让目标中心位于正前方 3 厘米处
+        fixed = self.d.geom("fixed_jaw_sph_tip1")
+        moving = self.d.geom("moving_jaw_sph_tip1")
+        frame = self.d.site("gripper_frame")
+        jac = np.zeros((3, self.m.nv))
+        for _ in range(8):
+            mujoco.mj_fwdPosition(self.m, self.d)
+            tip = (fixed.xpos + moving.xpos) / 2
+            point = tip + 0.03 * frame.xmat.reshape(3, 3)[:, 0]
+            delta = target - point
+            if np.linalg.norm(delta) < 1e-5:
+                break
+
+            # 肩、肘、腕的俯仰角之和保持不变
+            mujoco.mj_jac(self.m, self.d, jac, None, point, self.m.body("gripper").id)
+            q[:3] += np.linalg.solve(jac[:, :3] - jac[:, 3:4], delta)
+            q[3] = 1.4 - q[1] - q[2]
+
+        self.d.qpos[:6] = q
+        self.d.ctrl[:] = q
+
+
+class FindTrash(PickCubeEnv):
+    """找到垃圾桶"""
+
+
+class PlaceCubeTask(PickCubeEnv):
+    """将夹起的立方体，放置到面前的垃圾桶中"""
 
 
 gym.register(id="walkbaby/pick_cube", entry_point="walkbaby.tasks.pick_cube:PickCubeEnv")
