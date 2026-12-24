@@ -96,22 +96,26 @@ class PickCubeEnv(gym.Env):
         return {"qpos": self.d.qpos[:6], "qvel": self.d.qvel[:6]}
 
     def _layout(self, spec: mujoco.MjSpec):
-        """把立方体和垃圾桶摆到工作台上。 工作空间：x的范围0.15~0.32，y的范围-0.2~0.2"""
-        # 1. 摆放垃圾桶
-        trash_body = spec.body("trash")
-        x = self.rng.uniform(0.15, 0.32)
-        y = self.rng.uniform(-0.2, 0.2)
-        trash_body.pos = (0.15, -0.1, 0)
+        """把立方体和垃圾桶摆到工作台上。工作空间：x的范围0.15~0.32，y的范围-0.2~0.2"""
+        # 1. 每格 5 毫米，以肩部为圆心，用大臂和小臂的总长估算正前方 ±45° 的抓取范围
+        x, y = np.mgrid[150:321:5, -200:201:5] / 1000
+        dx = x - spec.body("shoulder").pos[0]
+        reach = np.linalg.norm(spec.body("lower_arm").pos) + np.linalg.norm(spec.body("wrist").pos)
+        mask = (np.hypot(dx, y) > reach) | (np.abs(y) > dx)
 
-        # 垃圾桶的占位
-        sx, sy, _ = spec.geom("trash_floor").size
-        x1, x2 = x - sx / 2 - 0.01, x + sx / 2 + 0.01
-        y1, y2 = y - sy / 2 - 0.01, y + sy / 2 + 0.01
+        # 2. 先摆垃圾桶，再摆立方体。按半对角线预留旋转空间
+        edge = np.minimum.reduce([x - 0.15, 0.32 - x, 0.2 - np.abs(y)])
+        cube_r = 0.01 * np.sqrt(2)
+        for name in ["trash", *self.cubes]:
+            r = 0.051 * np.sqrt(2) if name == "trash" else cube_r
+            i, j = self.rng.choice(np.argwhere(~mask & (edge >= r)))
+            body = spec.body(name)
+            body.pos = (x[i, j], y[i, j], 0 if name == "trash" else 0.01)
+            angle = self.rng.uniform(0, 2 * np.pi)
+            body.quat = (np.cos(angle / 2), 0, 0, np.sin(angle / 2))
 
-        # 2. 摆放立方体
-        for cube in self.cubes:
-            cube_body = spec.body(cube)
-            print(cube_body)
+            # 3. 标记下一个立方体不能放的位置，物体之间至少留 1 厘米
+            mask[np.hypot(x - x[i, j], y - y[i, j]) < r + cube_r + 0.01] = True
 
         return spec
 
