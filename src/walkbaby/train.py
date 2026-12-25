@@ -9,13 +9,13 @@ import numpy as np
 import torch
 from lerobot.configs import FeatureType
 from lerobot.configs import PolicyFeature
-from lerobot.policies import GaussianActorConfig
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorObservationEncoder
-from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorPolicy
 from lerobot.rl.algorithms.sac import SACAlgorithm
 from lerobot.rl.algorithms.sac import SACAlgorithmConfig
 from lerobot.rl.buffer import ReplayBuffer
 
+from walkbaby.model import ACTSACConfig
+from walkbaby.model import ACTSACPolicy
 from walkbaby.scene.pick_cube import CUBE_COLORS
 from walkbaby.tasks.pick_cube import PickCubeEnv
 
@@ -73,8 +73,9 @@ class PrivilegedCriticEncoder(torch.nn.Module):
         return torch.cat([base, self.privileged_encoder(obs[PRIVILEGED])], dim=-1)
 
 
-def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str) -> GaussianActorPolicy:
-    config = GaussianActorConfig(
+def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str) -> ACTSACPolicy:
+    config = ACTSACConfig(
+        chunk_size=HORIZON,
         input_features={
             STATE: PolicyFeature(type=FeatureType.STATE, shape=shape[STATE]),
             IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=shape[IMAGE]),
@@ -87,7 +88,7 @@ def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str
         freeze_vision_encoder=False,
         device=device,
     )
-    return GaussianActorPolicy(config)
+    return ACTSACPolicy(config)
 
 
 def with_privileged(state: dict[str, torch.Tensor], critic_state: np.ndarray, device: str) -> dict[str, torch.Tensor]:
@@ -99,7 +100,7 @@ def with_privileged(state: dict[str, torch.Tensor], critic_state: np.ndarray, de
     return {**state, PRIVILEGED: value}
 
 
-def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
+def train(steps: int, device: str, out: Path, seed: int) -> ACTSACPolicy:
     """训练单一策略完成整个拾取任务。"""
     if steps <= 0:
         raise ValueError("steps 必须大于 0")
@@ -112,7 +113,7 @@ def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
     return policy
 
 
-def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) -> GaussianActorPolicy:
+def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) -> ACTSACPolicy:
     def observe(obs):
         state = to_tensors(obs, env.render(), env.target_color, device)
         if not PRIVILEGED_CRITIC:
