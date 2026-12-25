@@ -16,7 +16,7 @@ CUBE_COLORS = {
 }
 
 
-WORKSPACE_PATH: Path = SCENE_XML.with_name("workspace_masks.npz")
+WORKSPACE_PATH: Path = SCENE_XML.with_name("pick_cube.npz")
 
 
 @cache

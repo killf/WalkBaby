@@ -2,31 +2,23 @@ from __future__ import annotations
 
 import argparse
 import csv
-from collections import Counter
-from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
-import gymnasium as gym
 import numpy as np
 import torch
 from lerobot.configs import FeatureType
 from lerobot.configs import PolicyFeature
-from lerobot.envs.configs import EnvConfig
 from lerobot.policies import GaussianActorConfig
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorObservationEncoder
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorPolicy
-from lerobot.processor.observation_processor import VanillaObservationProcessorStep
 from lerobot.rl.algorithms.sac import SACAlgorithm
 from lerobot.rl.algorithms.sac import SACAlgorithmConfig
 from lerobot.rl.buffer import ReplayBuffer
-from transformers import CLIPTextModel
-from transformers import CLIPTokenizer
 
-from walkbaby.tasks import pick_cube as task
+from walkbaby.scene.pick_cube import CUBE_COLORS
+from walkbaby.tasks.pick_cube import PickCubeEnv
 
-CLIP_MODEL = "openai/clip-vit-base-patch32"
 BUFFER_CAPACITY = 10_000
 BATCH_SIZE = 64
 
@@ -38,42 +30,16 @@ TASK = "observation.environment_state"
 PRIVILEGED = "observation.privileged"
 
 
-@EnvConfig.register_subclass("walkbaby")
-@dataclass
-class WalkBabyEnvConfig(EnvConfig):
-    """拾取立方体的环境，在 LeRobot 的工具看来是这样。"""
-
-    task: str | None = task.TASK_NAME
-    fps: int = 20
-
-
-@torch.no_grad()
-def encode_tasks(device: str) -> dict[str, np.ndarray]:
-    """训练前一次性编码每个阶段的所有颜色指令。"""
-    tokenizer = CLIPTokenizer.from_pretrained(CLIP_MODEL)
-    model = CLIPTextModel.from_pretrained(CLIP_MODEL).to(device).eval()
-    prompts = task.instructions()
-    tokens = tokenizer(list(prompts.values()), padding=True, return_tensors="pt").to(device)
-    vectors = model(**tokens).pooler_output.float().cpu().numpy()
-    return dict(zip(prompts, vectors, strict=True))
-
-
-PROCESSOR = VanillaObservationProcessorStep()
-
-
-def make_env(**kwargs) -> gym.Env:
-    """通过 LeRobot 声明的 Gymnasium ID 创建任务环境。"""
-    config = WalkBabyEnvConfig()
-    return gym.make(config.gym_id, disable_env_checker=config.disable_env_checker, **config.gym_kwargs, **kwargs)
-
-
-def to_tensors(obs: dict[str, np.ndarray], task: np.ndarray, device: str) -> dict[str, torch.Tensor]:
-    """场景的一次观测，变成策略要的、大小为 1 的一个批次。
-
-    处理器把场景的词汇换成 LeRobot 的，再把相机变成编码器要的浮点张量。
-    """
-    batch = PROCESSOR.observation({**obs, "environment_state": task})
-    return {key: value.to(device) for key, value in batch.items()}
+def to_tensors(obs: dict[str, np.ndarray], image: np.ndarray, target_color: str, device: str) -> dict[str, torch.Tensor]:
+    """策略只读关节、腕部 RGB 图像和目标 RGB 颜色。"""
+    joints = np.concatenate((obs["qpos"], obs["qvel"]))
+    rgb = CUBE_COLORS[target_color.removesuffix("_cube")][:3]
+    pixels = torch.as_tensor(image, device=device).permute(2, 0, 1).float() / 255
+    return {
+        STATE: torch.as_tensor(joints, dtype=torch.float32, device=device).unsqueeze(0),
+        IMAGE: pixels.unsqueeze(0),
+        TASK: torch.as_tensor(rgb, dtype=torch.float32, device=device).unsqueeze(0),
+    }
 
 
 class PrivilegedCriticEncoder(torch.nn.Module):
@@ -116,6 +82,7 @@ def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str
         # actor 和 critic 共用编码器：视觉特征由 critic 的 TD 损失来训。
         # critic 的编码器另外多接一路特权观测（见 PrivilegedCriticEncoder）。
         shared_encoder=True,
+        freeze_vision_encoder=False,
         device=device,
     )
     return GaussianActorPolicy(config)
@@ -130,46 +97,29 @@ def with_privileged(state: dict[str, torch.Tensor], critic_state: np.ndarray, de
     return {**state, PRIVILEGED: value}
 
 
-def write_log(file: TextIO, step: int, stage: str, phase: str, rewards: dict[str, float], ends: Counter, diagnostics: dict[str, float]) -> None:
-    """把这一段的平均奖励项和回合结束原因写进 CSV。"""
-    row = {"step": step, "stage": stage, "training_stage": phase} | {f"reward/{k}": rewards.get(k, 0.0) for k in task.REWARD_KEYS}
-    row |= {f"terminated/{k}": v for k, v in ends.items()}
-    row |= {f"diagnostic/{k}": v for k, v in diagnostics.items()}
-    writer = csv.DictWriter(file, fieldnames=list(row))
-    if file.tell() == 0:
-        writer.writeheader()
-    writer.writerow(row)
-    file.flush()
-
-
-def train(steps: int, device: str, out: Path, seed: int, *, target_color: str | None = None, through: str | None = None) -> GaussianActorPolicy:
-    """训一个策略，让它按子任务的顺序走完一整个回合。
-
-    ``seed`` 固定这次运行的场景抽取、初始权重和采样。少了它，两次运行连初始权重都不一样，
-    就分不清是代码变了还是运气变了——够取距离的运行间波动实测有 40 mm。
-
-    策略和 ``progress.csv`` 都落在 ``out`` 里。
-    """
+def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
+    """训练单一策略完成整个拾取任务。"""
     if steps <= 0:
         raise ValueError("steps 必须大于 0")
-    embeddings = encode_tasks(device)
     torch.manual_seed(seed)
+    np.random.seed(seed)
     out.mkdir(parents=True, exist_ok=True)
-    config = task.PickCubeConfig(target_color=target_color)
-    curriculum = task.Curriculum(steps, through, target_color)
-    with make_env(seed=seed, config=config, curriculum=curriculum, render=True) as env, (out / "progress.csv").open("w", newline="") as log:
-        policy = _train(env, steps, device, embeddings, log)
+    with PickCubeEnv(height=96, width=128) as env, (out / "progress.csv").open("w", newline="") as log:
+        policy = _train(env, steps, device, seed, log)
     policy.save_pretrained(out)
-    np.savez(out / "instructions.npz", **embeddings)
     return policy
 
 
-def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarray], log: TextIO) -> GaussianActorPolicy:
+def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) -> GaussianActorPolicy:
     def observe(obs):
-        state = to_tensors(obs, embeddings[env.unwrapped.instruction], device)
-        return with_privileged(state, env.unwrapped.critic_state, device) if PRIVILEGED_CRITIC else state
+        state = to_tensors(obs, env.render(), env.target_color, device)
+        if not PRIVILEGED_CRITIC:
+            return state
+        # 仅训练 critic 时使用真实物体位置。
+        positions = np.concatenate([env.d.body(name).xpos for name in (env.target_color, "trash")])
+        return with_privileged(state, positions.astype(np.float32), device)
 
-    obs, _ = env.reset()
+    obs, _ = env.reset(seed=seed)
     state = observe(obs)
     shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
     policy = build_policy(shape, env.action_space.shape[0], device)
@@ -177,61 +127,42 @@ def _train(env: gym.Env, steps: int, device: str, embeddings: dict[str, np.ndarr
         # critic 的编码器接上特权观测。必须在 SACAlgorithm 之前换：它建 critic 的头时按编码器
         # 的输出维度定输入维度。
         policy.encoder_critic = PrivilegedCriticEncoder(
-            policy.encoder_actor, privileged_dim=env.unwrapped.critic_state_dim, latent_dim=policy.config.latent_dim
+            policy.encoder_actor, privileged_dim=shape[PRIVILEGED][0], latent_dim=policy.config.latent_dim,
         )
-    policy.train()
-    algorithm = SACAlgorithm(policy=policy, config=SACAlgorithmConfig.from_policy_config(policy.config))
+    policy.to(device).train()
+    config = SACAlgorithmConfig.from_policy_config(policy.config)
+    config.discount = 0.999
+    algorithm = SACAlgorithm(policy=policy, config=config)
     algorithm.make_optimizers_and_scheduler()
     buffer = ReplayBuffer(capacity=min(steps, BUFFER_CAPACITY), device=device, state_keys=list(shape))
 
-    window: dict[str, float] = defaultdict(float)
-    diagnostics: dict[str, float] = defaultdict(float)
-    ends: Counter = Counter({name: 0 for name in task.CAUSES})
-    logged = 0
+    writer = csv.writer(log)
+    writer.writerow(["step", "episode_step", "target", "reward", "total_reward", "terminated", "truncated"])
     for step in range(steps):
-        env.unwrapped.set_iteration(step, steps)
         action = policy.select_action(state)[0].cpu().numpy()
-        next_obs, reward, terminated, truncated, info = env.step(action)
+        next_obs, reward, terminated, truncated, _ = env.step(action)
         next_state = observe(next_obs)
         buffer.add(
             state=state,
             action=torch.as_tensor(action, device=device).unsqueeze(0),
             reward=reward,
             next_state=next_state,
-            # 只有真正的终止才打断自举（done=True）：超时截断的下一状态仍然有价值，
-            # critic 继续从它自举。
-            done=terminated,
+            # 超时已经结算失败代价，不从下一回合估算未来收益。
+            done=terminated or truncated,
             truncated=truncated,
         )
         state = next_state
-        for name, value in info["rewards"].items():
-            window[name] += value
-        for name, value in info["diagnostics"].items():
-            diagnostics[name] += value
         if buffer.size >= BATCH_SIZE:
             algorithm.update(iter([buffer.sample(BATCH_SIZE)]))
-        if terminated or truncated:
-            # 训练时每到一个回合边界就重抽一个场景，阶段从头开始。
-            ends.update(name for name, hit in info["causes"].items() if hit)
-            if step + 1 < steps:
-                env.unwrapped.randomize_scene()
-                obs, _ = env.reset()
-                state = observe(obs)
-        if (step + 1) % 100 == 0 or step + 1 == steps or info["phase_changed"]:
-            write_log(
-                log,
-                step + 1,
-                info["stage"],
-                info["training_stage"],
-                {name: value / (step + 1 - logged) for name, value in window.items()},
-                ends,
-                {name: value / (step + 1 - logged) for name, value in diagnostics.items()},
-            )
-            window = defaultdict(float)
-            diagnostics = defaultdict(float)
-            ends = Counter({name: 0 for name in task.CAUSES})
-            logged = step + 1
+        if (step + 1) % 100 == 0 or step + 1 == steps or terminated or truncated:
+            writer.writerow([step + 1, env.current_step, env.target_color, reward, env.task_reward.total_reward, terminated, truncated])
+            log.flush()
+        if (terminated or truncated) and step + 1 < steps:
+            obs, _ = env.reset()
+            state = observe(obs)
 
+    if PRIVILEGED_CRITIC:
+        policy.encoder_critic = policy.encoder_actor
     return policy
 
 
@@ -241,8 +172,6 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("logs/rl"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--target-color", choices=task.COLORS, help="指定目标颜色，默认每回合随机选择")
-    parser.add_argument("--through", choices=[t.name for t in task.TASKS], help="训练到哪个子任务为止")
     args = parser.parse_args()
     train(**vars(args))
 

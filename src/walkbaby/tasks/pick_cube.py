@@ -20,6 +20,10 @@ class PickCubeEnv(gym.Env):
     m: mujoco.MjModel
     d: mujoco.MjData
     r: mujoco.Renderer
+    height: int
+    width: int
+    max_steps: int
+    current_step: int
     control_hz: int = 25
     target_color: str
     task_reward: "PickCubeReward"
@@ -35,8 +39,8 @@ class PickCubeEnv(gym.Env):
         self.spec: mujoco.MjSpec = mujoco.MjSpec.from_file(str(SCENE_XML), {})
         self.action_space = gym.spaces.Box(-1, 1, (6,))
         self.observation_space = gym.spaces.Dict({
-            "qpos": gym.spaces.Box(-1, 1, (6,)),
-            "qvel": gym.spaces.Box(-1, 1, (6,)),
+            "qpos": gym.spaces.Box(-np.inf, np.inf, (6,), dtype=np.float64),
+            "qvel": gym.spaces.Box(-np.inf, np.inf, (6,), dtype=np.float64),
         })
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -51,7 +55,7 @@ class PickCubeEnv(gym.Env):
         ground_style = self.rng.choice(ground.GROUND_STYLES)
         spec.geom(ground.GROUND_GEOM).material = ground_style
 
-        # 随机选择 1～4 种颜色，确保包含指定目标。
+        # 随机选择 1～4 种颜色。
         n_cube = self.rng.integers(1, len(CUBE_COLORS) + 1)
         cube_colors = self.rng.choice(list(CUBE_COLORS.keys()), n_cube, False)
 
@@ -155,6 +159,20 @@ class PickCubeReward:
     _time_bonus: float = 2.0
     _bonus_seconds: float = 30.0
     total_reward: float = 0.0
+    _progress: float = 0.0
+    _cost: float = 0.0
+    _last_ctrl: NDArray[np.float64] | None
+    _motion_step: int
+    _jaw_change: float = 0.0
+    _strain_steps: int = 0
+    _arm: NDArray[np.bool_]
+    _floor: int
+    _bin_floor: int
+    _cubes: set[int]
+    _wrong_grasp: bool
+    _misplaced: int
+    _supported: set[int]
+    _in_bin: set[int]
     _terminal: bool
     _timed_out: bool
     _proximity: float
@@ -166,11 +184,18 @@ class PickCubeReward:
     _trash_seen: NDArray[np.bool_]
     _best_alignment: float
     _best_transport: float
+    _grip_gap: float
     _grasp_start: int | None
     _last_grasp: int | None
 
     def __init__(self, env: PickCubeEnv, spec: mujoco.MjSpec) -> None:
         self.env = env
+        self._last_ctrl = None
+        self._motion_step = env.current_step
+        self._arm = env.m.body_rootid[env.m.geom_bodyid] == env.m.body("base").id
+        self._floor = env.m.geom("ground_floor").id
+        self._bin_floor = env.m.geom("trash_floor").id
+        self._cubes = {env.m.geom(f"{name}_geom").id for name in env.cubes}
         self._fingers = (env.m.body("gripper").id, env.m.body("moving_jaw_so101_v1").id)
         rim = spec.geom("trash_wall_px_rim")
         wall = spec.geom("trash_wall_px")
@@ -186,6 +211,7 @@ class PickCubeReward:
         self._trash_seen = np.zeros(len(self._trash_points), dtype=bool)
         self._best_alignment = 0.0
         self._best_transport = 0.0
+        self._grip_gap = 0.0
         self._grasp_start = None
         self._last_grasp = None
         self._settle_start = None
@@ -193,7 +219,7 @@ class PickCubeReward:
         self._terminal = False
         self._timed_out = False
         self._proximity = 0.0
-        self.total_reward = self._score()
+        self._progress = self.total_reward = self._score()
 
     @staticmethod
     def _grid(grid, height, mask) -> NDArray[np.float64]:
@@ -201,17 +227,52 @@ class PickCubeReward:
         valid = mask[x, y + 450]
         return np.column_stack((x[valid] / 1000, y[valid] / 1000, np.full(valid.sum(), height)))
 
+    def _motion_cost(self) -> float:
+        """按控制步采样动作突变、反向开合、功率、堵转和碰撞。"""
+        env = self.env
+        d = env.d
+        cost = 0.0
+        if self._last_ctrl is not None:
+            change = (d.ctrl - self._last_ctrl) / np.ptp(env.m.jnt_range[:6], axis=1)
+            jump = max(0.0, float(np.abs(change[:5]).max()) - 0.25)
+            reversal = max(0.0, -self._jaw_change * change[5] - 0.04)
+            self._jaw_change = change[5]
+            cost += 0.01 * (jump + reversal)
+        self._last_ctrl = d.ctrl.copy()
+
+        power = np.abs(d.actuator_force * d.actuator_velocity).sum()
+        cost += 0.002 * max(0.0, power / 25 - 1)
+        limits = env.m.actuator_forcerange[:5, 1]
+        error = np.abs(d.ctrl[:5] - d.qpos[:5])
+        strained = np.any((error > 0.10) & (np.abs(d.actuator_force[:5]) >= 0.95 * limits))
+        self._strain_steps = self._strain_steps + 1 if strained else 0
+        if self._strain_steps > env.control_hz // 2:
+            cost += 0.002
+
+        # 只检查撞地和自碰撞。用接触穿透深度估计冲击，容许指尖轻触桌面。
+        a, b = d.contact.geom.T
+        arm = self._arm
+        hits = (arm[a] & (arm[b] | (b == self._floor))) | (arm[b] & (a == self._floor))
+        depth = -d.contact.dist[hits].min(initial=0)
+        return float(cost + min(0.2, 10 * max(0.0, depth - 0.0015)))
+
     def reward(self) -> float:
-        """以初始视野为基线，每步只返回进度变化。"""
+        """操作进度与可恢复扣分分别计算，只有实际动作代价逐步累积。"""
         if self._terminal or self._timed_out:
             return 0.0
+        if self._motion_step != self.env.current_step:
+            self._motion_step = self.env.current_step
+            self._cost += self._motion_cost()
         previous = self.total_reward
-        self.total_reward = self._score()
-        if self.env.is_truncated():
-            # 超时撤回未完成的进度，成功或失败恰好发生在最后一步时优先结算。
+        self._progress = self._score()
+        if self._terminal and self._progress < 0:
+            self.total_reward = previous + self._failure_penalty
+        elif self.env.is_truncated():
             self._timed_out = True
-            self.total_reward = -1.0
-        return self.total_reward - previous
+            self.total_reward = -1.0 - self._cost - self._misplaced
+        else:
+            self.total_reward = self._progress - 0.5 * self._wrong_grasp - self._misplaced - self._cost
+        return float(self.total_reward - previous)
 
     def is_terminal(self) -> bool:
         return self._terminal
@@ -226,34 +287,45 @@ class PickCubeReward:
         tip = (fixed + moving) / 2
         height = cube.xpos[2] - np.abs(cube.xmat[6:]) @ env.m.geom_size[cube.id]
 
-        placement = self._placement(cube)
+        held = self._contacts(cube, axis)
+        placement = self._placement(cube, gap, tip)
         if self._terminal:
             return placement
 
+        if cube.id in self._supported and cube.id not in self._in_bin and self._out_of_reach(cube.xpos, workspace_mask()):
+            self._terminal = True
+            return self._failure_penalty
+
+        if self._wrong_grasp:
+            self._grasp_start = None
+            self._settle_start = None
+            if self._last_grasp is None:
+                return self._progress
+            self._last_grasp = None
+            self._best_transport = 0.0
+            self._proximity = 0.0
+            return 0.3 * float(self._cube_seen.mean()) + self._best_alignment
+
         # 闭爪时方块可能短暂转动，连续三步双指夹持才给抓取分。
-        if self._grasped(cube, axis):
+        if held:
             if self._grasp_start is None:
                 self._grasp_start = env.current_step
             if env.current_step - self._grasp_start + 1 < 3:
-                return self.total_reward
+                return self._progress
             if self._last_grasp is None:
                 self._proximity = 0.0
+            self._grip_gap = gap
             self._last_grasp = env.current_step
             return self._carry(cube, height)
 
         self._grasp_start = None
         if self._last_grasp is not None and placement > 0:
-            return max(self.total_reward, placement)
-
-        # 可达掩码仅适用于桌面，空中搬运可以经过边界之外。
-        if height <= 0.002 and self._out_of_reach(cube.xpos, workspace_mask()) and self._grounded(cube.id):
-            self._terminal = True
-            return self.total_reward + self._failure_penalty
+            return placement
 
         if self._last_grasp is not None:
             # 忽略一帧接触抖动。真正脱手后保留探索记录，扣回失去的进度。
             if env.current_step - self._last_grasp <= 1:
-                return self.total_reward
+                return self._progress
             self._last_grasp = None
             self._best_alignment = 0.0
             self._best_transport = 0.0
@@ -261,9 +333,50 @@ class PickCubeReward:
 
         return self._search(cube, tip, gap, axis)
 
-    def _grounded(self, geom_id: int) -> bool:
-        floor = self.env.m.geom("ground_floor").id
-        return any(c.dist <= 0 and floor in c.geom and geom_id in c.geom for c in self.env.d.contact)
+    def _contacts(self, cube, axis) -> bool:
+        """沿接触法线从下往上追踪支撑，排除仅靠桶壁或侧面相碰的情况。"""
+        env = self.env
+        left, right, pairs = set(), set(), set()
+        supports = set()
+        for contact in env.d.contact:
+            if contact.dist > 0:
+                continue
+            a, b = contact.geom
+            normal = contact.frame[:3]
+            if abs(normal[2]) >= 0.5:
+                supports.add((a, b) if normal[2] > 0 else (b, a))
+            if a in self._cubes and b in self._cubes:
+                pairs.add((a, b))
+                continue
+            if a in self._cubes:
+                a, b, normal = b, a, -normal
+            if b not in self._cubes:
+                continue
+            # 法线由夹指指向方块，只有夹指相向施力才构成夹持。
+            body = env.m.geom_bodyid[a]
+            offset = (contact.pos - env.d.geom_xpos[b]) @ axis
+            if body == self._fingers[0] and offset < -0.005 and normal @ axis > 0.5:
+                left.add(b)
+            if body == self._fingers[1] and offset > 0.005 and normal @ axis < -0.5:
+                right.add(b)
+
+        # 两指也可能分别压住两块相邻的方块。
+        multiple = any((a in left and b in right) or (b in left and a in right) for a, b in pairs)
+        self._wrong_grasp = multiple or bool((left & right) - {cube.id})
+        self._supported = {self._floor}
+        self._in_bin = {self._bin_floor}
+        trash = env.d.body("trash")
+        rotation = trash.xmat.reshape(3, 3)
+        for a, b in sorted(supports, key=lambda pair: env.d.geom_xpos[pair[1], 2]):
+            if a in self._supported and a != self._bin_floor and (b in self._cubes or b == self._bin_floor):
+                self._supported.add(b)
+            if a in self._in_bin and b in self._cubes:
+                center = (env.d.geom_xpos[b] - trash.xpos) @ rotation
+                extent = np.abs(rotation.T @ env.d.geom_xmat[b].reshape(3, 3)) @ env.m.geom_size[b]
+                if np.all(np.abs(center[:2]) + extent[:2] <= self._inner_half_width + 0.0005) and center[2] + extent[2] <= self._rim_height + 0.001:
+                    self._in_bin.add(b)
+        self._misplaced = len(self._in_bin - {self._bin_floor, cube.id})
+        return cube.id in left and cube.id in right
 
     @staticmethod
     def _out_of_reach(position, mask) -> bool:
@@ -304,22 +417,6 @@ class PickCubeReward:
         seen[unseen] = visible[:len(grid)]
         return visible[len(grid):]
 
-    def _grasped(self, cube, axis) -> bool:
-        """两指必须分别接触目标中心的两侧，排除单指推碰和压在顶面。"""
-        fixed, moving = self._fingers
-        left = right = False
-        for contact in self.env.d.contact:
-            a, b = contact.geom
-            if cube.id not in (a, b) or contact.dist > 0:
-                continue
-            body = self.env.m.geom_bodyid[b if a == cube.id else a]
-            # 将接触法线统一为从夹爪指向方块，要求两侧相向施力。
-            normal = contact.frame[:3] if b == cube.id else -contact.frame[:3]
-            offset = (contact.pos - cube.xpos) @ axis
-            left |= body == fixed and offset < -0.005 and normal @ axis > 0.5
-            right |= body == moving and offset > 0.005 and normal @ axis < -0.5
-        return bool(left and right)
-
     def _search(self, cube, tip, gap, axis) -> float:
         """新视野和最佳对准程度分别计分，遮挡期间不使用目标距离。"""
         corners = (self._corners * self.env.m.geom_size[cube.id]) @ cube.xmat.reshape(3, 3).T
@@ -331,44 +428,61 @@ class PickCubeReward:
             # 留出 0.2 分跟随当前距离，后退后重新靠近也有反馈。近处留出闭爪空间。
             proximity = 1 / (1 + 10 * float(distance))
             self._proximity = 0.2 * min(1.0, 1.4 * proximity)
-            score = 0.6 * proximity + self._alignment(offset, gap, axis)
+            score = 0.2 + 0.3 * proximity + self._alignment(cube, offset, gap, axis)
             self._best_alignment = max(self._best_alignment, score)
-        return 0.2 * float(self._cube_seen.mean()) + self._best_alignment + self._proximity
+        return 0.3 * float(self._cube_seen.mean()) + self._best_alignment + self._proximity
 
-    def _alignment(self, delta, gap, axis) -> float:
+    def _alignment(self, cube, delta, gap, axis) -> float:
+        """张爪、对准、闭爪分别贡献 0.2、0.5、0.3 分。"""
         env = self.env
         if gap <= 0.005 or gap >= 0.065:
             return 0.0
-        for name in env.cubes:
-            if name != env.target_color and self._grasped(env.d.geom(f"{name}_geom"), axis):
-                return 0.0
-        # 指尖间距 32～42 毫米可容纳旋转后的方块，过度张开则降分。
+
+        # 靠近目标即可学习张爪，指尖间距 32～42 毫米最合适。
+        near = float(np.clip((0.10 - np.linalg.norm(delta)) / 0.06, 0, 1))
         opening = min(1.0, (gap - 0.005) / 0.027, (0.065 - gap) / 0.023)
-        frame = env.d.site("gripper_frame").xmat.reshape(3, 3)
-        depth, lateral, offset = delta @ frame
+        score = 0.2 * near * opening
+        depth, lateral, offset = delta @ env.d.site("gripper_frame").xmat.reshape(3, 3)
         if abs(offset) >= gap / 2:
-            return 0.0
-        # 目标中心位于指尖内侧 7 毫米。
+            return score
+
+        # 用方块在夹持方向的投影宽度估计剩余间隙，适应不同朝向。
+        width = 2 * np.abs(axis @ cube.xmat.reshape(3, 3)) @ env.m.geom_size[cube.id]
         error = ((depth + 0.007) / 0.015) ** 2 + (lateral / 0.01) ** 2 + (offset / 0.01) ** 2
-        return float(opening / (1 + error))
+        score += 0.5 / (1 + error)
+        if error < 1 and gap >= width - 0.002:
+            closing = np.clip((0.042 - gap) / (0.042 - width), 0, 1)
+            score += 0.3 * closing * (1 - error)
+        return float(score)
 
     def _carry(self, cube, height) -> float:
-        """夹住得 2 分，抬高 6 厘米得 4 分，探索并靠近桶口最高 6 分。"""
+        """夹稳得 2.5 分，抬高 6 厘米得 4 分，探索和对准桶口最高 6.5 分。"""
         env = self.env
-        lift = float(np.clip(height / 0.06, 0, 1))
+        lift = float(np.clip((height - 0.002) / 0.058, 0, 1))
         rim = self._view(self._trash_points, self._trash_seen, env.d.geom_xpos[self._rim_ids], self._rim_ids)
-        approach = 0.0
         if rim.sum() >= 2:
             trash = env.d.body("trash")
             center = trash.xpos + self._rim_height * trash.xmat.reshape(3, 3)[:, 2]
-            distance = np.linalg.norm(cube.xpos - center - [0, 0, 0.06])
+            delta = cube.xpos - center - [0, 0, 0.06]
+            distance = np.linalg.norm(delta)
             proximity = 1 / (1 + 10 * float(distance))
-            self._proximity = 0.2 * lift * min(1.0, 1.8 * proximity)
-            approach = 1.6 * proximity
-        self._best_transport = max(self._best_transport, lift * (2.0 + approach))
-        return 2.0 + self._best_transport + lift * 0.2 * float(self._trash_seen.mean()) + self._proximity
+            # 靠近桶口后，进一步引导方块中心对准开口。
+            centered = 1 / (1 + (np.linalg.norm(delta[:2]) / 0.03) ** 2 + (delta[2] / 0.06) ** 2)
+            self._best_transport = max(self._best_transport, 0.2 + 1.3 * proximity)
+            self._proximity = 0.2 * min(1.0, 1.8 * proximity) + 0.5 * centered
+        # 夹爪与方块在同一空间位置的相对速度，整体搬运不会被误判为滑落。
+        jac = np.empty((3, env.m.nv))
+        mujoco.mj_jac(env.m, env.d, jac, None, cube.xpos, self._fingers[0])
+        velocity = env.d.joint(f"{env.target_color}_joint").qvel[:3]
+        slip = np.linalg.norm(velocity - jac @ env.d.qvel)
+        # 闭爪时桌面上的方块会旋转，离地后再按相对滑速扣分。
+        quality = float(np.clip((0.10 - slip) / 0.08, 0, 1)) if lift > 0 else 1.0
+        transport = self._best_transport + self._proximity + 0.3 * float(self._trash_seen.mean())
+        score = float(2.0 + quality * (0.5 + lift * (1.5 + transport)))
+        # 忽略关节微振，持续降低或偏离时仍然扣回进度。
+        return self._progress if 0 < self._progress - score < 0.03 else score
 
-    def _placement(self, cube) -> float:
+    def _placement(self, cube, gap, tip) -> float:
         """按桶内坐标判断松爪和落底，连续稳定 5 步才成功。"""
         env = self.env
         trash = env.d.body("trash")
@@ -380,43 +494,45 @@ class PickCubeReward:
             self._tilt_start = env.current_step
         elif env.current_step - self._tilt_start + 1 >= self._tilt_steps:
             self._terminal = True
-            return self.total_reward + self._failure_penalty
+            return self._failure_penalty
 
-        if rotation[2, 2] >= 0.98 and self._out_of_reach(trash.xpos, trash_workspace_mask()) and self._grounded(env.m.geom("trash_floor").id):
+        if rotation[2, 2] >= 0.98 and self._out_of_reach(trash.xpos, trash_workspace_mask()) and self._bin_floor in self._supported:
             self._terminal = True
-            return self.total_reward + self._failure_penalty
+            return self._failure_penalty
 
         # 只接受本次有效夹持后的投放，碰巧掉进桶里不能完成任务。
-        if self._last_grasp is None:
+        if self._last_grasp is None or self._wrong_grasp:
             return 0.0
         center = (cube.xpos - trash.xpos) @ rotation
         extent = np.abs(rotation.T @ cube.xmat.reshape(3, 3)) @ env.m.geom_size[cube.id]
         bottom = center[2] - extent[2]
-        below = center[2] + extent[2] <= self._rim_height
+        below = center[2] + extent[2] <= self._rim_height + 0.001
         half_width = self._inner_half_width if below else self._rim_half_width
         inside = np.all(np.abs(center[:2]) + extent[:2] <= half_width + 0.0005)
         velocity = env.d.joint(f"{env.target_color}_joint").qvel
+        bin_velocity = env.d.joint("trash_joint").qvel
+        relative = velocity[:3] - bin_velocity[:3] - np.cross(rotation @ bin_velocity[3:], cube.xpos - trash.xpos)
+        stable_bin = np.linalg.norm(bin_velocity[:3]) < 0.02 and np.linalg.norm(bin_velocity[3:]) < 0.5
         if rotation[2, 2] < 0.98 or np.any(np.abs(center[:2]) > half_width):
             self._settle_start = None
             return 0.0
         if bottom >= self._rim_height:
-            # 高处释放或擦过桶沿时，中心在桶口内且仍在下落就保留进度。
             self._settle_start = None
-            return self.total_reward if velocity[2] < 0 else 0.0
+            # 仅在桶口内、横向运动缓慢时鼓励松爪。按实际开度计分，反复开合不累加。
+            opening = gap - self._grip_gap
+            safe = stable_bin and np.linalg.norm(relative[:2]) < 0.10 and -0.70 <= relative[2] <= 0.02
+            safe = safe and np.linalg.norm(cube.xpos - tip) <= 0.04
+            if inside and safe and opening > 0.002 and bottom <= self._rim_height + 0.12:
+                return 6.5 + 0.5 * min(1.0, (opening - 0.002) / 0.018)
+            return min(self._progress, 7.0) if relative[2] < -0.01 else 0.0
 
-        # 松爪后必须确认目标已离开两指，且直接接触桶底。
-        touching = landed = missed = False
-        for contact in env.d.contact:
-            a, b = contact.geom
-            if cube.id not in (a, b) or contact.dist > 0:
-                continue
-            other = b if a == cube.id else a
-            touching |= env.m.geom_bodyid[other] in self._fingers
-            landed |= other == env.m.geom("trash_floor").id
-            missed |= other == env.m.geom("ground_floor").id
-
-        still = np.linalg.norm(velocity[:3]) < 0.02 and np.linalg.norm(velocity[3:]) < 1.0
-        if not inside or not below or touching or not landed or missed or not still:
+        touching = any(c.dist <= 0 and cube.id in c.geom and
+                       any(env.m.geom_bodyid[g] in self._fingers for g in c.geom) for c in env.d.contact)
+        landed = cube.id in self._in_bin
+        on_floor = any(c.dist <= 0 and cube.id in c.geom and self._bin_floor in c.geom for c in env.d.contact)
+        missed = cube.id in self._supported
+        still = np.linalg.norm(relative) < 0.02 and np.linalg.norm(velocity[3:]) < 1.0
+        if touching or not landed or missed or not still or not stable_bin:
             self._settle_start = None
         elif self._settle_start is None:
             self._settle_start = env.current_step
@@ -425,16 +541,16 @@ class PickCubeReward:
             elapsed = env.current_step / env.control_hz
             return 10.0 + self._time_bonus * max(0.0, 1 - elapsed / self._bonus_seconds)
 
-        if touching or (missed and not landed):
+        if touching or (missed and not on_floor):
             return 0.0
         # 碰撞时可能短暂同时接触地面和桶底，只中断稳定计时。
         if not inside:
-            return self.total_reward if landed or velocity[2] < 0 else 0.0
+            return self._progress if on_floor or relative[2] < 0 else 0.0
         if missed:
-            return self.total_reward
+            return self._progress
         # 最低点进入桶内后按深度计分。
         depth = float(np.clip(1 - bottom / self._rim_height, 0, 1))
-        return 6.0 + 1.5 * depth
+        return max(self._progress, 7.0 + depth) if landed else 7.0 + depth
 
 
 gym.register(id="walkbaby/pick_cube", entry_point="walkbaby.tasks.pick_cube:PickCubeEnv")

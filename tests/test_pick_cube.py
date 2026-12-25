@@ -15,6 +15,18 @@ def disable_renderer(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
 
 
+def test_observation_only_contains_joints():
+    env = PickCubeEnv()
+    obs, _ = env.reset(seed=4)
+    assert set(obs) == set(env.observation_space.spaces) == {"qpos", "qvel"}
+    assert env.observation_space.contains(obs)
+    assert obs["qpos"].shape == obs["qvel"].shape == (6,)
+    obs, *_ = env.step(np.zeros(6))
+    assert set(obs) == {"qpos", "qvel"}
+    assert env.observation_space.contains(obs)
+    assert env.target_color in env.cubes
+
+
 def test_layout():
     env = PickCubeEnv()
     spec = env.spec.copy()
@@ -105,7 +117,7 @@ def test_search_baseline_and_reacquisition(monkeypatch):
 
     monkeypatch.setattr(PickCubeReward, "_view", view)
     env.reset(seed=4)
-    baseline = 0.2 * (count / len(env.task_reward._cube_points))
+    baseline = 0.3 * (count / len(env.task_reward._cube_points))
     assert env.task_reward.total_reward == pytest.approx(baseline)
     assert env.reward() == 0
     found = True
@@ -195,6 +207,24 @@ def test_workspace_mask():
     assert env.reward() == -10 and env.is_terminal()
 
 
+def test_open_and_close_guidance():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    reward = env.task_reward
+    cube = env.d.geom(f"{env.target_color}_geom")
+    frame = env.d.site("gripper_frame").xmat.reshape(3, 3)
+    axis = frame[:, 2]
+
+    def score(gap, lateral):
+        delta = frame @ [-0.007, lateral, 0]
+        return reward._alignment(cube, delta, gap, axis)
+
+    # 偏离目标时张爪仍有引导，但空抓不能提高得分。
+    assert score(0.005, 0.025) < score(0.020, 0.025) < score(0.040, 0.025)
+    assert score(0.040, 0.025) < score(0.040, 0.010) < score(0.040, 0)
+    assert score(0.042, 0) < score(0.038, 0) < score(0.034, 0)
+
+
 def test_grasp_cube_wrong_color():
     env = PickCubeEnv()
     env.reset(seed=4)
@@ -206,10 +236,13 @@ def test_grasp_cube_wrong_color():
     target[:], wrong[:] = wrong.copy(), target.copy()
     low, high = env.m.jnt_range[:6].T
     action = 2 * (env.d.ctrl - low) / (high - low) - 1
-    for _ in range(5):
-        env.step(action)
+    for i in range(5):
+        _, reward, done, _, _ = env.step(action)
         assert env.d.body(other).xpos[2] > 0.06
-        assert env.task_reward.total_reward < 2 and not env.is_terminal()
+        assert reward == (-0.5 if i == 0 else 0.0) and not done
+    action[5] = 2 * (0.45 - low[5]) / (high[5] - low[5]) - 1
+    assert env.step(action)[1] >= 0.5
+    assert not env.task_reward._wrong_grasp
 
 
 def grasp_target(env):
@@ -218,8 +251,134 @@ def grasp_target(env):
     action = 2 * (env.d.ctrl - low) / (high - low) - 1
     for _ in range(3):
         env.step(action)
-    assert env.task_reward.total_reward >= 2
+    assert env.task_reward.total_reward >= 2.5
     return action
+
+
+def test_release_only_over_safe_opening():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    grasp_target(env)
+    reward = env.task_reward
+    joint = env.d.joint(f"{env.target_color}_joint")
+    cube = env.d.geom(f"{env.target_color}_geom")
+    joint.qvel[:] = 0
+    opened = reward._grip_gap + 0.02
+    assert reward._placement(cube, opened, cube.xpos) == 0
+
+    joint.qpos[:3] = env.d.body("trash").xpos + [0, 0, reward._rim_height + 0.06]
+    mujoco.mj_forward(env.m, env.d)
+    assert reward._placement(cube, reward._grip_gap + 0.001, cube.xpos) == 0
+    assert 6.5 < reward._placement(cube, opened - 0.01, cube.xpos) < reward._placement(cube, opened, cube.xpos) <= 7
+    assert reward._placement(cube, opened, cube.xpos + [0.15, 0, 0]) == 0
+    for speed in ([0.2, 0, 0], [0, 0, 1], [0, 0, -1]):
+        joint.qvel[:3] = speed
+        assert reward._placement(cube, opened, cube.xpos) <= reward.total_reward
+    joint.qvel[:] = 0
+    env.d.joint("trash_joint").qvel[0] = 0.8
+    assert reward._placement(cube, opened, cube.xpos) <= reward.total_reward
+
+
+@pytest.mark.parametrize("stack", [False, True])
+def test_bin_support_and_wrong_color_penalty(stack):
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    action = grasp_target(env)
+    trash = env.d.body("trash")
+    other = next(name for name in env.cubes if name != env.target_color)
+    wrong = env.d.joint(f"{other}_joint")
+    target = env.d.joint(f"{env.target_color}_joint")
+    wrong.qpos[:3] = trash.xpos + [0, 0, 0.014]
+    offset = [0, 0, 0.034] if stack else [0.027, 0, 0.014]
+    target.qpos[:3] = trash.xpos + trash.xmat.reshape(3, 3) @ offset
+    for joint in (wrong, target):
+        joint.qpos[3:] = trash.xquat
+        joint.qvel[:] = 0
+    for _ in range(25):
+        if env.step(action)[2]:
+            break
+    assert env.is_terminal()
+    assert env.task_reward.total_reward == pytest.approx(10 + 2 * (1 - env.d.time / 30) - 1)
+
+
+def test_unreachable_stack():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    other = next(name for name in env.cubes if name != env.target_color)
+    for name, z in [(other, 0.01), (env.target_color, 0.03)]:
+        env.d.joint(f"{name}_joint").qpos[:] = [0.5, 0, z, 1, 0, 0, 0]
+    _, reward, done, _, _ = env.step(np.zeros(6))
+    assert done and reward == -10 and env.reward() == 0
+
+
+def test_lowering_and_slip():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    grasp_target(env)
+    reward = env.task_reward
+    cube = env.d.geom(f"{env.target_color}_geom")
+    assert reward._carry(cube, 0.06) >= 4
+    assert reward._carry(cube, 0) == pytest.approx(2.5)
+    env.d.joint(f"{env.target_color}_joint").qvel[2] = -0.2
+    assert reward._carry(cube, 0.06) == pytest.approx(2)
+
+
+def test_motion_cost():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    env.current_step += 1
+    assert env.reward() == 0
+    env.d.ctrl[5] = 1.0
+    env.current_step += 1
+    assert env.reward() == 0
+    env.d.ctrl[5] = 0
+    env.current_step += 1
+    assert env.reward() < 0 and env.reward() == 0
+    env.d.ctrl[0] = 1.5
+    env.current_step += 1
+    assert env.reward() < 0
+    env.d.actuator_force[:] = 2
+    env.d.actuator_velocity[:] = 5
+    env.current_step += 1
+    assert env.reward() < 0 and env.reward() == 0
+
+
+def test_arm_impact_and_stall():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    reward = env.task_reward
+    env.d.ctrl[0] = 0.15
+    env.d.qpos[0] = 0
+    env.d.actuator_force[0] = env.m.actuator_forcerange[0, 1]
+    for _ in range(env.control_hz // 2):
+        assert reward._motion_cost() == 0
+    assert reward._motion_cost() > 0
+
+    move_gripper(env, 0.32, 0, target=np.array([0.21, 0.04, -0.004]))
+    mujoco.mj_forward(env.m, env.d)
+    env.d.actuator_force[:] = 0
+    assert reward._motion_cost() > 0.05
+
+
+def test_grasp_multiple_cubes():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    move_gripper(env, 0.31, -0.007, clearance=0.06)
+    mujoco.mj_forward(env.m, env.d)
+    other = next(name for name in env.cubes if name != env.target_color)
+    target = env.d.joint(f"{env.target_color}_joint").qpos
+    wrong = env.d.joint(f"{other}_joint").qpos
+    wrong[:] = target
+    axis = env.d.site("gripper_frame").xmat.reshape(3, 3)[:, 2]
+    target[:3] += 0.00999 * axis
+    wrong[:3] -= 0.00999 * axis
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -0.5
+    low, high = env.m.jnt_range[:6].T
+    action = 2 * (env.d.ctrl - low) / (high - low) - 1
+    for _ in range(4):
+        assert env.step(action)[1] == 0
+        assert env.task_reward._last_grasp is None
 
 
 def test_place_cube_near_inner_wall():
@@ -252,11 +411,13 @@ def test_time_bonus(monkeypatch, seconds, bonus):
 
     # 固定落底姿态，让第 5 个稳定控制步恰好落在指定时间。
     monkeypatch.setattr("mujoco.mj_step", lambda *args: None)
+    low, high = env.m.jnt_range[:6].T
+    action = 2 * (env.d.ctrl - low) / (high - low) - 1
     env.current_step = round(seconds * env.control_hz) - 5
     for _ in range(4):
-        assert not env.step(np.zeros(6))[2]
+        assert not env.step(action)[2]
     previous = env.task_reward.total_reward
-    _, reward, done, truncated, _ = env.step(np.zeros(6))
+    _, reward, done, truncated, _ = env.step(action)
     assert done and not truncated
     assert previous + reward == pytest.approx(10 + bonus)
     assert env.reward() == 0
@@ -416,12 +577,12 @@ def test_pick_cube_reward(seed, retry, height):
                                          (0.04, -0.005, 8), (0.04, 0.07, 24)]:
             move_gripper(ref, opening, distance, target=target)
             move(steps)
-        assert 4 <= total < 6 and not env.is_terminal()
+        assert 4 <= total <= 6.5 and not env.is_terminal()
 
     target = env.d.body("trash").xpos + [0, 0, env.task_reward._rim_height + height]
     move_gripper(ref, 0.06, 0, target=target, pitch=1.2)
     move(50, smooth=True)
-    assert not env.is_terminal()
+    assert total <= 6.5 and not env.is_terminal()
     ref.d.ctrl[5] = 0.6
     move(35, instant=True)
     assert env.is_terminal() and total == pytest.approx(10 + 2 * (1 - env.d.time / 30))
