@@ -326,21 +326,31 @@ def test_lowering_and_slip():
 def test_motion_cost():
     env = PickCubeEnv()
     env.reset(seed=4)
-    env.current_step += 1
-    assert env.reward() == 0
-    env.d.ctrl[5] = 1.0
-    env.current_step += 1
-    assert env.reward() == 0
-    env.d.ctrl[5] = 0
-    env.current_step += 1
-    assert env.reward() < 0 and env.reward() == 0
+    for opening in (0, 1, 0):
+        env.d.ctrl[5] = opening
+        env.current_step += 1
+        assert env.reward() == 0
     env.d.ctrl[0] = 1.5
     env.current_step += 1
-    assert env.reward() < 0
+    assert env.reward() == 0
     env.d.actuator_force[:] = 2
     env.d.actuator_velocity[:] = 5
     env.current_step += 1
-    assert env.reward() < 0 and env.reward() == 0
+    assert env.reward() == pytest.approx(-0.00028)
+    assert env.reward() == 0
+
+
+def test_stall_requires_same_stationary_joint():
+    env = PickCubeEnv()
+    env.reset(seed=4)
+    env.d.ctrl[:2] = env.d.qpos[:2] + 0.2
+    for i in range(env.control_hz):
+        env.d.actuator_force[:2] = 0
+        env.d.actuator_force[i % 2] = env.m.actuator_forcerange[i % 2, 1]
+        assert env.task_reward._motion_cost() == 0
+    env.d.qvel[:2] = 0.2
+    for _ in range(env.control_hz):
+        assert env.task_reward._motion_cost() == 0
 
 
 def test_arm_impact_and_stall():

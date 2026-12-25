@@ -169,7 +169,7 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=100_000)
-    parser.add_argument("--out", type=Path, default=Path("logs/rl"))
+    parser.add_argument("--out", type=Path, default=Path("logs"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()

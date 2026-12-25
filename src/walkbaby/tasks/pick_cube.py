@@ -161,10 +161,8 @@ class PickCubeReward:
     total_reward: float = 0.0
     _progress: float = 0.0
     _cost: float = 0.0
-    _last_ctrl: NDArray[np.float64] | None
     _motion_step: int
-    _jaw_change: float = 0.0
-    _strain_steps: int = 0
+    _strain_steps: NDArray[np.int32]
     _arm: NDArray[np.bool_]
     _floor: int
     _bin_floor: int
@@ -190,7 +188,7 @@ class PickCubeReward:
 
     def __init__(self, env: PickCubeEnv, spec: mujoco.MjSpec) -> None:
         self.env = env
-        self._last_ctrl = None
+        self._strain_steps = np.zeros(5, dtype=np.int32)
         self._motion_step = env.current_step
         self._arm = env.m.body_rootid[env.m.geom_bodyid] == env.m.body("base").id
         self._floor = env.m.geom("ground_floor").id
@@ -228,25 +226,19 @@ class PickCubeReward:
         return np.column_stack((x[valid] / 1000, y[valid] / 1000, np.full(valid.sum(), height)))
 
     def _motion_cost(self) -> float:
-        """按控制步采样动作突变、反向开合、功率、堵转和碰撞。"""
+        """只对高功率、持续堵转和碰撞扣分。"""
         env = self.env
         d = env.d
-        cost = 0.0
-        if self._last_ctrl is not None:
-            change = (d.ctrl - self._last_ctrl) / np.ptp(env.m.jnt_range[:6], axis=1)
-            jump = max(0.0, float(np.abs(change[:5]).max()) - 0.25)
-            reversal = max(0.0, -self._jaw_change * change[5] - 0.04)
-            self._jaw_change = change[5]
-            cost += 0.01 * (jump + reversal)
-        self._last_ctrl = d.ctrl.copy()
-
         power = np.abs(d.actuator_force * d.actuator_velocity).sum()
-        cost += 0.002 * max(0.0, power / 25 - 1)
+        cost = 0.0002 * max(0.0, power / 25 - 1)
+
+        # 同一关节持续半秒接近力矩上限且几乎不动，才算堵转。
         limits = env.m.actuator_forcerange[:5, 1]
         error = np.abs(d.ctrl[:5] - d.qpos[:5])
-        strained = np.any((error > 0.10) & (np.abs(d.actuator_force[:5]) >= 0.95 * limits))
-        self._strain_steps = self._strain_steps + 1 if strained else 0
-        if self._strain_steps > env.control_hz // 2:
+        strained = (error > 0.10) & (np.abs(d.actuator_force[:5]) >= 0.95 * limits) & (np.abs(d.qvel[:5]) < 0.05)
+        self._strain_steps[~strained] = 0
+        self._strain_steps[strained] += 1
+        if self._strain_steps.max() > env.control_hz // 2:
             cost += 0.002
 
         # 只检查撞地和自碰撞。用接触穿透深度估计冲击，容许指尖轻触桌面。
