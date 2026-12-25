@@ -16,10 +16,17 @@ CUBE_COLORS = {
 }
 
 
-WORKSPACE_PATH: Path = SCENE_XML.with_name("workspace_mask.npy")
+WORKSPACE_PATH: Path = SCENE_XML.with_name("workspace_masks.npz")
 
 
 @cache
-def workspace_mask() -> NDArray[np.bool_]:
-    """1 毫米可达网格，索引为 [x_mm, y_mm + 450]。"""
-    return np.load(WORKSPACE_PATH, mmap_mode="r")
+def workspace_mask(name: str = "cube") -> NDArray[np.bool_]:
+    """抓取或投放的 1 毫米可达网格，索引为 [x_mm, y_mm + 450]。"""
+    with np.load(WORKSPACE_PATH) as masks:
+        mask = masks[name]
+    mask.flags.writeable = False
+    return mask
+
+
+def trash_workspace_mask() -> NDArray[np.bool_]:
+    return workspace_mask("trash")
