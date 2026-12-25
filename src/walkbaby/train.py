@@ -137,7 +137,8 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
     buffer = ReplayBuffer(capacity=min(steps, BUFFER_CAPACITY), device=device, state_keys=list(shape))
 
     writer = csv.writer(log)
-    writer.writerow(["step", "episode_step", "target", "reward", "total_reward", "terminated", "truncated"])
+    writer.writerow(["step", "episode_id", "episode_step", "target", "reward", "total_reward", "terminated", "truncated", "end_reason"])
+    episode_id = 1
     for step in range(steps):
         action = policy.select_action(state)[0].cpu().numpy()
         next_obs, reward, terminated, truncated, _ = env.step(action)
@@ -155,10 +156,14 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
         if buffer.size >= BATCH_SIZE:
             algorithm.update(iter([buffer.sample(BATCH_SIZE)]))
         if (step + 1) % 100 == 0 or step + 1 == steps or terminated or truncated:
-            writer.writerow([step + 1, env.current_step, env.target_color, reward, env.task_reward.total_reward, terminated, truncated])
+            writer.writerow([
+                step + 1, episode_id, env.current_step, env.target_color, reward, env.task_reward.total_reward,
+                terminated, truncated, env.task_reward.end_reason,
+            ])
             log.flush()
         if (terminated or truncated) and step + 1 < steps:
             obs, _ = env.reset()
+            episode_id += 1
             state = observe(obs)
 
     if PRIVILEGED_CRITIC:

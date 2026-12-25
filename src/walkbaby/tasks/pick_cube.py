@@ -156,6 +156,7 @@ class PickCubeReward:
     _settle_steps: int = 5
     _tilt_steps: int = 5
     _failure_penalty: float = -10.0
+    _timeout_penalty: float = -1.0
     _time_bonus: float = 2.0
     _bonus_seconds: float = 30.0
     total_reward: float = 0.0
@@ -171,8 +172,7 @@ class PickCubeReward:
     _misplaced: int
     _supported: set[int]
     _in_bin: set[int]
-    _terminal: bool
-    _timed_out: bool
+    end_reason: str | None
     _proximity: float
     _settle_start: int | None
     _tilt_start: int | None
@@ -214,8 +214,7 @@ class PickCubeReward:
         self._last_grasp = None
         self._settle_start = None
         self._tilt_start = None
-        self._terminal = False
-        self._timed_out = False
+        self.end_reason = None
         self._proximity = 0.0
         self._progress = self.total_reward = self._score()
 
@@ -250,24 +249,24 @@ class PickCubeReward:
 
     def reward(self) -> float:
         """操作进度与可恢复扣分分别计算，只有实际动作代价逐步累积。"""
-        if self._terminal or self._timed_out:
+        if self.end_reason is not None:
             return 0.0
         if self._motion_step != self.env.current_step:
             self._motion_step = self.env.current_step
             self._cost += self._motion_cost()
         previous = self.total_reward
         self._progress = self._score()
-        if self._terminal and self._progress < 0:
+        if self.is_terminal() and self._progress < 0:
             self.total_reward = previous + self._failure_penalty
-        elif self.env.is_truncated():
-            self._timed_out = True
-            self.total_reward = -1.0 - self._cost - self._misplaced
         else:
             self.total_reward = self._progress - 0.5 * self._wrong_grasp - self._misplaced - self._cost
+            if self.env.is_truncated():
+                self.end_reason = "timeout"
+                self.total_reward += self._timeout_penalty
         return float(self.total_reward - previous)
 
     def is_terminal(self) -> bool:
-        return self._terminal
+        return self.end_reason not in (None, "timeout")
 
     def _score(self) -> float:
         env = self.env
@@ -281,11 +280,11 @@ class PickCubeReward:
 
         held = self._contacts(cube, axis)
         placement = self._placement(cube, gap, tip)
-        if self._terminal:
+        if self.is_terminal():
             return placement
 
         if cube.id in self._supported and cube.id not in self._in_bin and self._out_of_reach(cube.xpos, workspace_mask()):
-            self._terminal = True
+            self.end_reason = "cube_out_of_reach"
             return self._failure_penalty
 
         if self._wrong_grasp:
@@ -485,11 +484,11 @@ class PickCubeReward:
         elif self._tilt_start is None:
             self._tilt_start = env.current_step
         elif env.current_step - self._tilt_start + 1 >= self._tilt_steps:
-            self._terminal = True
+            self.end_reason = "trash_tipped"
             return self._failure_penalty
 
         if rotation[2, 2] >= 0.98 and self._out_of_reach(trash.xpos, trash_workspace_mask()) and self._bin_floor in self._supported:
-            self._terminal = True
+            self.end_reason = "trash_out_of_reach"
             return self._failure_penalty
 
         # 只接受本次有效夹持后的投放，碰巧掉进桶里不能完成任务。
@@ -529,7 +528,7 @@ class PickCubeReward:
         elif self._settle_start is None:
             self._settle_start = env.current_step
         elif env.current_step - self._settle_start + 1 >= self._settle_steps:
-            self._terminal = True
+            self.end_reason = "success"
             elapsed = env.current_step / env.control_hz
             return 10.0 + self._time_bonus * max(0.0, 1 - elapsed / self._bonus_seconds)
 

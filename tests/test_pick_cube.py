@@ -177,10 +177,12 @@ def test_pick_cube_out_of_reach():
         target[:2] = [x, y]
         _, reward, terminated, truncated, _ = env.step(np.zeros(6))
         assert terminated and not truncated
+        assert env.task_reward.end_reason == "cube_out_of_reach"
         assert reward == -10.0 and env.task_reward.total_reward == previous + reward
         assert env.reward() == 0
     env.reset(seed=4)
     assert env.task_reward.total_reward == 0 and not env.is_terminal()
+    assert env.task_reward.end_reason is None
 
 
 def test_workspace_mask():
@@ -408,7 +410,7 @@ def test_place_cube_near_inner_wall():
     assert env.is_terminal() and env.task_reward.total_reward > 10
 
 
-@pytest.mark.parametrize("seconds, bonus", [(15, 1.0), (29.96, 2 / 750), (30, 0.0), (40, 0.0)])
+@pytest.mark.parametrize("seconds, bonus", [(15, 1.0), (29.96, 2 / 750), (30, 0.0), (40, 0.0), (60, 0.0)])
 def test_time_bonus(monkeypatch, seconds, bonus):
     env = PickCubeEnv()
     env.reset(seed=4)
@@ -430,6 +432,7 @@ def test_time_bonus(monkeypatch, seconds, bonus):
     _, reward, done, truncated, _ = env.step(action)
     assert done and not truncated
     assert previous + reward == pytest.approx(10 + bonus)
+    assert env.task_reward.end_reason == "success"
     assert env.reward() == 0
 
 
@@ -461,6 +464,7 @@ def test_trash_out_of_reach():
     trash[2] = 0
     mujoco.mj_forward(env.m, env.d)
     assert env.reward() == -10 and env.is_terminal()
+    assert env.task_reward.end_reason == "trash_out_of_reach"
     assert env.reward() == 0
 
 
@@ -480,9 +484,15 @@ def test_timeout_after_grasp():
     env = PickCubeEnv(max_steps=4)
     env.reset(seed=4)
     action = grasp_target(env)
-    previous = env.task_reward.total_reward
+    ref = PickCubeEnv()
+    ref.reset(seed=4)
+    grasp_target(ref)
+    expected = ref.step(action)[1]
     _, reward, done, truncated, _ = env.step(action)
-    assert truncated and not done and previous + reward == pytest.approx(-1)
+    assert truncated and not done
+    assert env.task_reward.end_reason == "timeout"
+    assert reward == pytest.approx(expected - 1)
+    assert env.task_reward.total_reward == pytest.approx(ref.task_reward.total_reward - 1)
     assert env.reward() == 0
 
 
@@ -538,6 +548,7 @@ def test_trash_overturned(angle, height):
     previous = env.task_reward.total_reward
     _, reward, done, truncated, _ = env.step(action)
     assert done and not truncated and reward == pytest.approx(-10)
+    assert env.task_reward.end_reason == "trash_tipped"
     assert env.task_reward.total_reward == pytest.approx(previous - 10)
     assert env.reward() == 0
 
