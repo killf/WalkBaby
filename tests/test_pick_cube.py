@@ -3,7 +3,7 @@ from itertools import combinations
 import mujoco
 import numpy as np
 
-from walkbaby.tasks.pick_cube import FindTrash, GraspCubeTask, PickCubeEnv, PlaceCubeTask
+from walkbaby.tasks.pick_cube import FindCubeTask, FindTrashTask, GraspCubeTask, PickCubeEnv, PlaceCubeTask
 
 
 def test_layout():
@@ -71,7 +71,7 @@ def test_grasp_cube_initialize(monkeypatch):
 
 def test_find_trash_initialize(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
-    env = FindTrash()
+    env = FindTrashTask()
     for seed in (1, 4, 42):
         env.reset(seed=seed)
         m, d = env.m, env.d
@@ -112,3 +112,194 @@ def test_place_cube_initialize(monkeypatch):
         offset = (cube.xpos - trash.xpos) @ trash.xmat.reshape(3, 3)
         assert np.max(np.abs(offset[:2])) < 0.035
         np.testing.assert_allclose(offset[2], 0.014, atol=0.001)
+
+
+def test_find_cube_reward_and_termination(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    assert env.reward() == 0.0
+    assert not env.is_terminal()
+
+    # 固定每步的最终姿态，排除控制器抖动造成的视野变化。
+    monkeypatch.setattr("mujoco.mj_step", lambda m, d, n: mujoco.mj_forward(m, d))
+
+    def scan(distance, yaw=0):
+        env._move_gripper(env.spec, opening=env.m.joint("gripper").range[0], distance=distance)
+        env.d.qpos[0] += yaw
+        _, reward, terminated, _, info = env.step(np.zeros(6))
+        assert env.reward() == 0.0
+        assert info == {}
+        assert terminated == (distance == 0.03 and yaw == 0)
+        return reward
+
+    first = scan(0.03, -0.6)
+    assert 0 < first <= 0.2
+    assert scan(0.03, -0.6) == 0
+    wider = scan(0.03, 0.4)
+    assert wider > 0
+    assert env._total_reward == 0.2 * env._seen.mean()
+    assert scan(0.03, -0.6) == 0
+    assert env._state == 0
+
+    far = scan(0.14)
+    assert env._state == 1
+    middle = scan(0.08)
+    close = scan(0.07)
+    assert min(far, middle, close) > 0
+    assert scan(0.08) == 0
+    assert scan(0.07) == 0
+    finish = scan(0.03)
+    assert finish > 0
+    np.testing.assert_allclose(first + wider + far + middle + close + finish, 2.0)
+
+    env.reset(seed=4)
+    assert env._state == 0
+    assert env._total_reward == 0
+    assert scan(0.03, -0.6) == first
+
+    # 目标中心移出画面，仍能看到立方体的一部分。
+    assert scan(0.08, 0.25) > 0
+    assert env._state == 1
+
+
+def test_find_cube_occlusion(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    GraspCubeTask.initialize(env, env.spec)
+    mujoco.mj_forward(env.m, env.d)
+
+    # 用桶底挡住相机，即使夹爪位置正确也不能获得成功奖励。
+    trash = env.d.joint(env.m.body("trash").jntadr[0]).qpos
+    trash[:3] = (env.d.cam("wrist_cam").xpos + env.d.body(env.target_color).xpos) / 2
+    mujoco.mj_forward(env.m, env.d)
+    assert env._target_distance() <= env._tolerance
+    assert env.reward() == 0.0
+    assert not env.is_terminal()
+
+
+def test_find_cube_initial_reward(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    monkeypatch.setattr("mujoco.mj_step", lambda m, d, n: mujoco.mj_forward(m, d))
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    visible = np.arange(len(env._grid)) < len(env._grid) // 2
+    baseline = 0.2 * visible.mean()
+    monkeypatch.setattr(env, "_view", lambda: (visible.copy(), False))
+    env.reset(seed=4)
+    assert env._total_reward == baseline
+    assert env.step(np.zeros(6))[1] == 0
+    visible[:] = True
+    assert env.step(np.zeros(6))[1] == 0.2 - baseline
+
+    monkeypatch.setattr(env, "_view", lambda: (visible.copy(), True))
+    env.reset(seed=4)
+    assert env._total_reward > 0.2
+    assert env.step(np.zeros(6))[1] == 0
+
+def test_find_cube_tracking(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    env._move_gripper(env.spec, opening=0, distance=0.08)
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() > 0
+    previous = env._total_reward
+
+    GraspCubeTask.initialize(env, env.spec)
+    mujoco.mj_forward(env.m, env.d)
+    trash = env.d.joint(env.m.body("trash").jntadr[0]).qpos
+    original = trash.copy()
+    trash[:3] = (env.d.cam("wrist_cam").xpos + env.d.body(env.target_color).xpos) / 2
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == 0
+    assert env._state == 2 and not env.is_terminal()
+    assert env._total_reward == previous
+
+    trash[:] = original
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == 2.0 - previous
+    assert env._state == 1 and env.is_terminal()
+
+
+def test_find_cube_grasp_pose(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    closed = env.m.joint("gripper").range[0]
+    # 指尖虽在位置容差内，但沿夹爪方向前进会偏离目标。
+    target = env.d.body(env.target_color).xpos + [0.008, 0, 0.03]
+    env._move_gripper(env.spec, opening=closed, distance=0, target=target)
+    mujoco.mj_forward(env.m, env.d)
+    env.reward()
+    assert env._state == 1 and env._target_distance() <= env._tolerance
+    assert not env.is_terminal() and env._total_reward < 2.0
+
+    for opening, pitch, roll in [(0, 1.4, 0), (closed, 1.24, 0), (closed, 1.4, 0.3)]:
+        env._move_gripper(env.spec, opening=opening, distance=0.03, pitch=pitch)
+        env.d.qpos[4] = roll
+        mujoco.mj_forward(env.m, env.d)
+        env.reward()
+        assert env._state == 1 and env._target_distance() <= env._tolerance
+        assert not env.is_terminal() and env._total_reward < 2.0
+
+
+def test_find_cube_step_updates_positions(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask()
+    for seed in range(5):
+        env.reset(seed=seed)
+        env.step(np.zeros(6))
+        camera = env.d.cam("wrist_cam").xpos.copy()
+        distance = env._target_distance()
+        mujoco.mj_fwdPosition(env.m, env.d)
+        np.testing.assert_allclose(camera, env.d.cam("wrist_cam").xpos)
+        np.testing.assert_allclose(distance, env._target_distance())
+
+
+def test_find_cube_search_again(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    visible = np.zeros(len(env._grid), dtype=bool)
+    found = False
+    monkeypatch.setattr(env, "_view", lambda: (visible.copy(), found))
+    env.reset(seed=4)
+    visible[:10] = True
+    search = env.reward()
+    found = True
+    discovery = env.reward()
+    assert search > 0 and discovery > 0
+
+    found = False
+    assert env.reward() == 0 and env._state == 2
+    visible[10:20] = True
+    np.testing.assert_allclose(env.reward(), search)
+    assert env.reward() == 0
+    found = True
+    assert env.reward() == 0 and env._state == 1
+    env._move_gripper(env.spec, opening=0, distance=0.08)
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() > 0
+    found = False
+    assert env.reward() == 0 and not env.is_terminal()
+
+
+def test_find_cube_out_of_reach(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    for x, y in [(0.35, 0), (0.17, 0.16), (0.17, -0.16)]:
+        env.reset(seed=4)
+        other = next(name for name in env.cubes if name != env.target_color)
+        env.d.joint(f"{other}_joint").qpos[:2] = [0.4, 0]
+        target = env.d.joint("red_cube_joint").qpos
+        target[:2] = [0.21, 0.04]
+        mujoco.mj_forward(env.m, env.d)
+        assert env.reward() >= 0 and not env.is_terminal()
+
+        previous = env._total_reward
+        target[:2] = [x, y]
+        _, reward, terminated, truncated, _ = env.step(np.zeros(6))
+        assert terminated and not truncated
+        assert reward == -10.0 and env._total_reward == previous + reward
+        assert env.reward() == 0

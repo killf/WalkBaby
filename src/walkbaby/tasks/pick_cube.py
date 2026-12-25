@@ -1,13 +1,14 @@
 """按指定颜色寻找、抓取、搬运和投放立方体。"""
 import gymnasium as gym
 import numpy as np
+from numpy.typing import NDArray
 import mujoco
 
 from walkbaby.scene import *
 from walkbaby.scene.pick_cube import *
 
-
 __all__ = ["PickCubeEnv", "FindCubeTask", "GraspCubeTask", "FindTrashTask", "PlaceCubeTask"]
+
 
 class PickCubeEnv(gym.Env):
     """The PickCube environment."""
@@ -23,6 +24,8 @@ class PickCubeEnv(gym.Env):
         self.width = width
         self.cubes: list[str] = []
         self._fixed_color = (kwargs.get("target_color") or "").removesuffix("_cube")
+        self.max_steps = kwargs.get("max_steps", 25 * 60)
+        self.current_step = 0
 
         self.spec: mujoco.MjSpec = mujoco.MjSpec.from_file(str(SCENE_XML), {})
         self.action_space = gym.spaces.Box(-1, 1, (6,))
@@ -78,6 +81,7 @@ class PickCubeEnv(gym.Env):
         mujoco.mj_forward(self.m, self.d)
 
         # 2. 返回观测
+        self.current_step = 0
         return self._observe(), {}
 
     def step(self, action):
@@ -91,7 +95,10 @@ class PickCubeEnv(gym.Env):
 
         self.d.ctrl[:] = (action + 1) * (high - low) / 2 + low
         mujoco.mj_step(self.m, self.d, int(1 / self.m.opt.timestep / 25))
-        return self._observe(), 0., False, False, {}
+        mujoco.mj_fwdPosition(self.m, self.d)
+
+        self.current_step += 1
+        return self._observe(), self.reward(), self.is_terminal(), self.is_truncated(), {}
 
     def render(self) -> np.ndarray:
         """渲染并获取腕部相机所看到的画面，格式：rgb"""
@@ -135,6 +142,18 @@ class PickCubeEnv(gym.Env):
         """初始化"""
         pass
 
+    def reward(self) -> float:
+        """计算奖励函数"""
+        return 0.
+
+    def is_terminal(self) -> bool:
+        """是否终止"""
+        return False
+
+    def is_truncated(self) -> bool:
+        """"""
+        return self.current_step >= self.max_steps
+
     def _move_gripper(self, spec, opening, distance, clearance=0., target=None, pitch=1.4):
         # 1. 转向目标，设置夹爪俯角
         cube = self.d.joint(f"{self.target_color}_joint").qpos
@@ -177,10 +196,112 @@ class PickCubeEnv(gym.Env):
 
 
 class FindCubeTask(PickCubeEnv):
-    """找到指定颜色的立方体，并将机械爪放到放到立方体的上方"""
+    """找到指定颜色的立方体，并将机械爪放到立方体的上方"""
+
+    _tolerance: float = 0.01
+    _grid: NDArray[np.float64] = np.mgrid[165:311:20, -180:181:20, 10:11].reshape(3, -1).T / 1000
+    _corners: NDArray[np.float64] = np.mgrid[-1:2:2, -1:2:2, -1:2:2].reshape(3, -1).T * 0.95
+    _groups: NDArray[np.uint8] = mujoco.MjvOption().geomgroup.copy()
+
+    _seen: NDArray[np.bool_]
+    _state: int  # 0 搜索，1 目标可见，2 重新搜索，3 目标越界
+    _reach: float
+    _best_approach: float
+    _out_of_reach_penalty: float = -10.0
+    _total_reward: float
 
     def initialize(self, spec: mujoco.MjSpec, **kwargs):
-        """无需初始化，直接复用场景初始化即可"""
+        """以初始视野为探索起点。"""
+        mujoco.mj_fwdPosition(self.m, self.d)
+        self._reach = np.linalg.norm(spec.body("lower_arm").pos) + np.linalg.norm(spec.body("wrist").pos)
+        self._best_approach = 0.0
+        self._seen, found = self._view()
+        self._state = 1 if found else 0
+        self._total_reward = self._score()
+
+    def _view(self) -> tuple[NDArray[np.bool_], bool]:
+        """检测工作台网格、目标中心和八个略向内缩的顶点。"""
+        camera = self.d.cam(so101.CAMERA_WRIST_ID)
+        cube = self.d.geom(f"{self.target_color}_geom")
+        corners = (self._corners * self.m.geom_size[cube.id]) @ cube.xmat.reshape(3, 3).T
+        rays = np.vstack((self._grid, cube.xpos, cube.xpos + corners)) - camera.xpos
+
+        # 只对视锥内的点检测遮挡。
+        x, y, z = (rays @ camera.xmat.reshape(3, 3)).T
+        h = -z * np.tan(np.deg2rad(self.m.cam_fovy[camera.id] / 2))
+        visible = (np.abs(x) < h * self.width / self.height) & (np.abs(y) < h)
+        indices = np.flatnonzero(visible)
+        if indices.size:
+            vectors = rays[indices]
+            lengths = np.linalg.norm(vectors, axis=1)
+            vectors /= lengths[:, None]
+            hit = np.empty(indices.size, dtype=np.int32)
+            depth = np.empty(indices.size)
+            mujoco.mj_multiRay(
+                self.m, self.d, camera.xpos, vectors.ravel(), self._groups, True,
+                self.m.cam_bodyid[camera.id], hit, depth, None, indices.size, lengths.max(),
+            )
+            clear = (depth < 0) | (depth >= lengths)
+            visible[indices] = np.where(indices < len(self._grid), clear, hit == cube.id)
+
+        # 中心可见，或至少两个顶点可见。
+        grid, target = np.split(visible, [len(self._grid)])
+        return grid, bool(target[0] or target[1:].sum() >= 2)
+
+    def _tip_offset(self) -> NDArray[np.float64]:
+        """从两指尖中点指向目标中心的向量。"""
+        fixed = self.d.geom("fixed_jaw_sph_tip1").xpos
+        moving = self.d.geom("moving_jaw_sph_tip1").xpos
+        return self.d.body(self.target_color).xpos - (fixed + moving) / 2
+
+    def _target_distance(self) -> float:
+        return float(np.linalg.norm(self._tip_offset() + [0, 0, 0.03]))
+
+    def _score(self) -> float:
+        """探索覆盖率和最佳接近程度分别计分，重新搜索时保留接近进度。"""
+        if self._state == 1:
+            if self.is_terminal():
+                return 2.0
+            self._best_approach = max(self._best_approach, 0.8 / (1 + 10 * self._target_distance()))
+        return 0.2 * float(self._seen.mean()) + self._best_approach
+
+    def reward(self) -> float:
+        """只返回本步增量，目标越界时一次性扣分。"""
+        if self._state == 3:
+            return 0.0
+
+        # 与布局时的抓取范围一致，只检查目标中心。
+        x, y = (self.d.body(self.target_color).xpos - self.d.body("shoulder").xpos)[:2]
+        if np.hypot(x, y) > self._reach or abs(y) > x:
+            self._state = 3
+            self._total_reward += self._out_of_reach_penalty
+            return self._out_of_reach_penalty
+
+        visible, found = self._view()
+        if found:
+            self._state = 1
+        else:
+            self._seen |= visible
+            if self._state == 1:
+                self._state = 2
+
+        previous = self._total_reward
+        self._total_reward = max(previous, self._score())
+        return self._total_reward - previous
+
+    def is_terminal(self) -> bool:
+        """目标越界失败，或夹爪以抓取姿态到达目标上方。"""
+        if self._state == 3:
+            return True
+        if self._state != 1 or self._target_distance() > self._tolerance:
+            return False
+        q = self.d.qpos
+        closed = q[5] <= self.m.joint("gripper").range[0] + 0.05
+        aligned = abs(q[1:4].sum() - 1.4) <= 0.15 and abs(q[4]) <= 0.15
+        # 沿夹爪方向前进 3 厘米后，指尖中点应对准立方体。
+        direction = self.d.site("gripper_frame").xmat.reshape(3, 3)[:, 0]
+        aimed = np.linalg.norm(self._tip_offset() - 0.03 * direction) <= self._tolerance
+        return bool(closed and aligned and aimed)
 
 
 class GraspCubeTask(PickCubeEnv):
@@ -190,6 +311,14 @@ class GraspCubeTask(PickCubeEnv):
         """保持夹爪闭合，从斜上方对准目标立方体。"""
         self._move_gripper(spec, opening=self.m.joint("gripper").range[0], distance=0.03)
 
+    def reward(self) -> float:
+        """计算奖励函数"""
+        return 0.
+
+    def is_terminal(self) -> bool:
+        """是否终止"""
+        return False
+
 
 class FindTrashTask(PickCubeEnv):
     """找到垃圾桶"""
@@ -198,6 +327,14 @@ class FindTrashTask(PickCubeEnv):
         """夹住目标立方体，使其最低点离地 6 厘米。"""
         # 2 厘米立方体对应约 0.06 弧度的开合角，中心位于指尖内侧 7 毫米
         self._move_gripper(spec, opening=0.06, distance=-0.007, clearance=0.06)
+
+    def reward(self) -> float:
+        """计算奖励函数"""
+        return 0.
+
+    def is_terminal(self) -> bool:
+        """是否终止"""
+        return False
 
 
 class PlaceCubeTask(PickCubeEnv):
@@ -217,6 +354,14 @@ class PlaceCubeTask(PickCubeEnv):
         cube = self.d.joint(f"{self.target_color}_joint").qpos
         cube[:3] = target - 0.007 * self.d.site("gripper_frame").xmat.reshape(3, 3)[:, 0]
         cube[3:] = self.d.body("gripper").xquat
+
+    def reward(self) -> float:
+        """计算奖励函数"""
+        return 0.
+
+    def is_terminal(self) -> bool:
+        """是否终止"""
+        return False
 
 
 gym.register(id="walkbaby/pick_cube", entry_point="walkbaby.tasks.pick_cube:PickCubeEnv")
