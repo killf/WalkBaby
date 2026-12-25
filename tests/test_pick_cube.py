@@ -2,6 +2,7 @@ from itertools import combinations
 
 import mujoco
 import numpy as np
+import pytest
 
 from walkbaby.scene.pick_cube import workspace_mask
 from walkbaby.tasks.pick_cube import FindCubeTask, FindTrashTask, GraspCubeTask, PickCubeEnv, PlaceCubeTask
@@ -341,7 +342,7 @@ def test_distant_cube_pose(monkeypatch):
         env.reward()
         assert env._state == 1 and env.is_terminal()
 
-        FindTrashTask.initialize(env, env.spec)
+        env._move_gripper(env.spec, opening=0.06, distance=-0.007, clearance=0.06)
         mujoco.mj_forward(env.m, env.d)
         assert np.all((low <= env.d.ctrl) & (env.d.ctrl <= high))
         cube = env.d.geom("red_cube_geom")
@@ -391,7 +392,7 @@ def test_grasp_cube_requires_continuous_contact(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
     env = GraspCubeTask(target_color="red")
     env.reset(seed=4)
-    FindTrashTask.initialize(env, env.spec)
+    env._move_gripper(env.spec, opening=0.06, distance=-0.007, clearance=0.06)
     mujoco.mj_forward(env.m, env.d)
     assert env.reward() == 1.5
     assert not env.is_terminal()
@@ -413,7 +414,7 @@ def test_grasp_cube_wrong_color(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
     env = GraspCubeTask(target_color="red")
     env.reset(seed=4)
-    FindTrashTask.initialize(env, env.spec)
+    env._move_gripper(env.spec, opening=0.06, distance=-0.007, clearance=0.06)
     # 保持红色目标不变，把另一个方块换到两指之间。
     other = next(name for name in env.cubes if name != env.target_color)
     red = env.d.joint("red_cube_joint").qpos
@@ -431,7 +432,7 @@ def test_grasp_cube_slip(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
     env = GraspCubeTask(target_color="red")
     env.reset(seed=4)
-    FindTrashTask.initialize(env, env.spec)
+    env._move_gripper(env.spec, opening=0.06, distance=-0.007, clearance=0.06)
     mujoco.mj_forward(env.m, env.d)
     assert env.reward() == 1.5
     env.d.joint("red_cube_joint").qvel[2] = -0.03
@@ -469,3 +470,192 @@ def test_grasp_cube_out_of_reach(monkeypatch):
     assert env.reward() == 0
     env.reset(seed=4)
     assert not env.is_terminal() and env.reward() == 0
+
+
+def test_find_trash_reward(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindTrashTask()
+    ref = PlaceCubeTask()
+    env.reset(seed=0)
+    ref.reset(seed=0)
+    assert env.reward() == 0 and not env.is_terminal()
+    initial = env._total_reward
+    start = env.d.ctrl.copy()
+    low, high = env.m.jnt_range[:6].T
+    total = 0.0
+    for i in range(55):
+        progress = 0.5 - 0.5 * np.cos(np.pi * min(1, (i + 1) / 40))
+        ctrl = start + progress * (ref.d.ctrl - start)
+        _, reward, done, _, _ = env.step(2 * (ctrl - low) / (high - low) - 1)
+        assert reward >= 0 and env.reward() == 0
+        total += reward
+        if done:
+            break
+    assert done and env._state == 1
+    np.testing.assert_allclose(initial + total, 2.0)
+
+
+def test_find_trash_reacquire_and_drop(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindTrashTask()
+    env.reset(seed=0)
+    visible = env._seen.copy()
+    found = True
+    monkeypatch.setattr(env, "_view", lambda: (visible.copy(), found))
+    assert env.reward() > 0
+    found = False
+    visible[:] = True
+    assert env.reward() > 0 and env._state == 2
+    found = True
+    assert env.reward() == 0 and env._state == 1
+    env.d.qpos[5] = 0.6
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -2.0 and env.is_terminal()
+    assert env.reward() == 0
+    env.reset(seed=0)
+    assert not env.is_terminal()
+    env.d.joint(f"{env.target_color}_joint").qpos[:2] = (0.4, 0)
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -10.0 and env.is_terminal()
+
+
+def test_place_cube_reward(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = PlaceCubeTask()
+    for seed in (0, 4, 42):
+        env.reset(seed=seed)
+        assert not env.is_terminal() and env.reward() == 0
+        low, high = env.m.jnt_range[:6].T
+        ctrl = env.d.ctrl.copy()
+        ctrl[5] = 0.6
+        total = env._total_reward
+        for i in range(30):
+            _, reward, done, _, _ = env.step(2 * (ctrl - low) / (high - low) - 1)
+            total += reward
+            assert reward >= 0 and env.reward() == 0
+            if i == 1:
+                assert env._state == 1 and not done
+            if done:
+                break
+        assert done and env._state == 2 and i >= env._settle_steps
+        np.testing.assert_allclose(total, 2.0)
+
+
+def test_place_cube_miss(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = PlaceCubeTask(target_color="red")
+    env.reset(seed=4)
+    # 其他方块落入桶内，指定方块落在桶外。
+    other = next(name for name in env.cubes if name != env.target_color)
+    env.d.joint(f"{other}_joint").qpos[:3] = env.d.body("trash").xpos + [0, 0, 0.014]
+    env.d.joint("red_cube_joint").qpos[:3] = [0.17, -0.17, 0.0099]
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -2 and env.is_terminal()
+    assert env.reward() == 0
+
+    env.reset(seed=4)
+    env.d.joint("red_cube_joint").qpos[:3] = [0.4, 0, 0.0099]
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -10 and env.is_terminal()
+    assert env.reward() == 0
+
+
+def test_place_cube_near_inner_wall(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = PlaceCubeTask()
+    env.reset(seed=4)
+    trash = env.d.body("trash")
+    cube = env.d.joint(f"{env.target_color}_joint").qpos
+    # 方块外侧距桶中心 44 mm，已在桶沿下方，距内壁还有 1 mm。
+    cube[:3] = trash.xpos + trash.xmat.reshape(3, 3) @ [0.034, 0, 0.014]
+    cube[3:] = trash.xquat
+    low, high = env.m.jnt_range[:6].T
+    action = 2 * (env.d.ctrl - low) / (high - low) - 1
+    for _ in range(15):
+        if env.step(action)[2]:
+            break
+    assert env._state == 2 and env._total_reward == 2
+
+
+@pytest.mark.parametrize("task", [FindCubeTask, FindTrashTask])
+def test_tracking_records_visible_grid_without_search_bonus(monkeypatch, task):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = task()
+    env.reset(seed=0)
+    visible = env._seen.copy()
+    unseen = np.flatnonzero(~visible)
+    found = True
+    monkeypatch.setattr(env, "_view", lambda: (visible.copy(), found))
+    env.reward()
+    visible[unseen[:10]] = True
+    assert env.reward() == 0
+    assert env._seen[unseen[:10]].all()
+    found = False
+    visible[unseen[10]] = True
+    np.testing.assert_allclose(env.reward(), 0.2 / len(visible))
+    assert env.reward() == 0
+
+
+@pytest.mark.parametrize("task", [FindCubeTask, GraspCubeTask, PlaceCubeTask])
+def test_airborne_cube_outside_mask(monkeypatch, task):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = task(target_color="red")
+    env.reset(seed=4)
+    cube = env.d.joint("red_cube_joint").qpos
+    cube[:] = [0.4, 0, 0.1, 1, 0, 0, 0]
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() >= 0 and not env.is_terminal()
+    cube[2] = 0.0099
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == -10 and env.is_terminal()
+    assert env.reward() == 0
+
+
+def test_carry_outside_table_and_back(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindTrashTask()
+    env.reset(seed=0)
+    low, high = env.m.jnt_range[:6].T
+    start = env.d.ctrl.copy()
+    for i in [*range(1, 19), *range(17, -1, -1)]:
+        ctrl = start.copy()
+        ctrl[3] -= i * 0.025
+        _, reward, done, _, _ = env.step(2 * (ctrl - low) / (high - low) - 1)
+        assert not done and reward >= 0
+        if i == 18:
+            assert env._out_of_reach()
+    assert not env._out_of_reach()
+
+
+def test_place_cube_tilt(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = PlaceCubeTask()
+    env.reset(seed=0)
+    low, high = env.m.jnt_range[:6].T
+    action = 2 * (env.d.ctrl - low) / (high - low) - 1
+    trash = env.d.joint("trash_joint").qpos
+
+    # 轻微倾斜后让桶自然回正。
+    angle = np.deg2rad(15)
+    trash[2] = 0.049 * np.sin(angle)
+    trash[3:] = [np.cos(angle / 2), np.sin(angle / 2), 0, 0]
+    mujoco.mj_forward(env.m, env.d)
+    assert env.reward() == 0 and not env.is_terminal()
+    for _ in range(10):
+        assert not env.step(action)[2]
+    assert env.d.body("trash").xmat[8] > 0.99
+
+    # 固定倾倒姿态，检查短时倾倒、恢复后重新计时和一次性扣分。
+    monkeypatch.setattr("mujoco.mj_step", lambda *args: None)
+    trash[3:] = [np.sqrt(0.5), np.sqrt(0.5), 0, 0]
+    for _ in range(3):
+        assert not env.step(action)[2]
+        assert env.reward() == 0
+    trash[3:] = [1, 0, 0, 0]
+    assert not env.step(action)[2]
+    trash[3:] = [np.sqrt(0.5), np.sqrt(0.5), 0, 0]
+    for _ in range(4):
+        assert not env.step(action)[2]
+    _, reward, done, _, _ = env.step(action)
+    assert done and reward == -2
+    assert env.reward() == 0
