@@ -7,6 +7,8 @@ from walkbaby.scene import *
 from walkbaby.scene.pick_cube import *
 
 
+__all__ = ["PickCubeEnv", "FindCubeTask", "GraspCubeTask", "FindTrashTask", "PlaceCubeTask"]
+
 class PickCubeEnv(gym.Env):
     """The PickCube environment."""
 
@@ -133,6 +135,46 @@ class PickCubeEnv(gym.Env):
         """初始化"""
         pass
 
+    def _move_gripper(self, spec, opening, distance, clearance=0., target=None, pitch=1.4):
+        # 1. 转向目标，设置夹爪俯角
+        cube = self.d.joint(f"{self.target_color}_joint").qpos
+        if target is None:
+            target = cube[:3]
+        x, y, _ = target - spec.body("shoulder").pos
+        q = self.d.qpos[:6]
+        q[:] = (-np.arctan2(y, x), -0.4, 0.5, pitch - 0.1, 0, opening)
+
+        # 2. 夹持时立方体随夹爪倾斜，用竖直方向的投影计算中心高度
+        gripper = self.d.body("gripper")
+        if clearance:
+            mujoco.mj_fwdPosition(self.m, self.d)
+            size = self.m.geom(f"{self.target_color}_geom").size
+            target[2] = clearance + np.abs(gripper.xmat.reshape(3, 3)[2]) @ size
+
+        # 3. 沿夹爪方向，以两指尖中点为基准求解关节角度
+        fixed = self.d.geom("fixed_jaw_sph_tip1")
+        moving = self.d.geom("moving_jaw_sph_tip1")
+        frame = self.d.site("gripper_frame")
+        jac = np.zeros((3, self.m.nv))
+        for _ in range(8):
+            mujoco.mj_fwdPosition(self.m, self.d)
+            tip = (fixed.xpos + moving.xpos) / 2
+            point = tip + distance * frame.xmat.reshape(3, 3)[:, 0]
+            delta = target - point
+            if np.linalg.norm(delta) < 1e-5:
+                break
+
+            # 肩、肘、腕的俯仰角之和保持不变
+            mujoco.mj_jac(self.m, self.d, jac, None, point, gripper.id)
+            jac[:, 1:3] -= jac[:, 3:4]
+            q[:3] += np.linalg.solve(jac[:, :3], delta)
+            q[3] = pitch - q[1] - q[2]
+
+        if clearance:
+            mujoco.mj_fwdPosition(self.m, self.d)
+            cube[3:] = gripper.xquat
+        self.d.ctrl[:] = q
+
 
 class FindCubeTask(PickCubeEnv):
     """找到指定颜色的立方体，并将机械爪放到放到立方体的上方"""
@@ -146,40 +188,35 @@ class GraspCubeTask(PickCubeEnv):
 
     def initialize(self, spec: mujoco.MjSpec, **kwargs):
         """保持夹爪闭合，从斜上方对准目标立方体。"""
-        # 1. 转向目标，夹爪向下倾斜约 80°
-        target = spec.body(self.target_color).pos
-        x, y, _ = target - spec.body("shoulder").pos
-        q = self.d.qpos[:6]
-        q[:] = (-np.arctan2(y, x), -0.4, 0.5, 1.3, 0, self.m.joint("gripper").range[0])
-
-        # 2. 以闭合的两指尖中点为起点，让目标中心位于正前方 3 厘米处
-        fixed = self.d.geom("fixed_jaw_sph_tip1")
-        moving = self.d.geom("moving_jaw_sph_tip1")
-        frame = self.d.site("gripper_frame")
-        jac = np.zeros((3, self.m.nv))
-        for _ in range(8):
-            mujoco.mj_fwdPosition(self.m, self.d)
-            tip = (fixed.xpos + moving.xpos) / 2
-            point = tip + 0.03 * frame.xmat.reshape(3, 3)[:, 0]
-            delta = target - point
-            if np.linalg.norm(delta) < 1e-5:
-                break
-
-            # 肩、肘、腕的俯仰角之和保持不变
-            mujoco.mj_jac(self.m, self.d, jac, None, point, self.m.body("gripper").id)
-            q[:3] += np.linalg.solve(jac[:, :3] - jac[:, 3:4], delta)
-            q[3] = 1.4 - q[1] - q[2]
-
-        self.d.qpos[:6] = q
-        self.d.ctrl[:] = q
+        self._move_gripper(spec, opening=self.m.joint("gripper").range[0], distance=0.03)
 
 
-class FindTrash(PickCubeEnv):
+class FindTrashTask(PickCubeEnv):
     """找到垃圾桶"""
+
+    def initialize(self, spec: mujoco.MjSpec, **kwargs):
+        """夹住目标立方体，使其最低点离地 6 厘米。"""
+        # 2 厘米立方体对应约 0.06 弧度的开合角，中心位于指尖内侧 7 毫米
+        self._move_gripper(spec, opening=0.06, distance=-0.007, clearance=0.06)
 
 
 class PlaceCubeTask(PickCubeEnv):
     """将夹起的立方体，放置到面前的垃圾桶中"""
+
+    def initialize(self, spec: mujoco.MjSpec, **kwargs):
+        """夹住目标立方体，指尖停在桶口中心上方 6 厘米。"""
+        rim = spec.geom("trash_wall_px_rim")
+        target = spec.body("trash").pos.copy()
+        target[2] += rim.pos[2] + rim.size[2] + 0.06
+
+        # 减小俯角，让夹爪能到达较远的桶口
+        self._move_gripper(spec, opening=0.06, distance=0, target=target, pitch=1.2)
+        mujoco.mj_fwdPosition(self.m, self.d)
+
+        # 立方体中心位于指尖内侧 7 毫米，姿态与夹爪一致
+        cube = self.d.joint(f"{self.target_color}_joint").qpos
+        cube[:3] = target - 0.007 * self.d.site("gripper_frame").xmat.reshape(3, 3)[:, 0]
+        cube[3:] = self.d.body("gripper").xquat
 
 
 gym.register(id="walkbaby/pick_cube", entry_point="walkbaby.tasks.pick_cube:PickCubeEnv")
