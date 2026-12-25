@@ -15,6 +15,7 @@ from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActo
 from lerobot.rl.algorithms.sac import SACAlgorithm
 from lerobot.rl.algorithms.sac import SACAlgorithmConfig
 from lerobot.rl.buffer import ReplayBuffer
+from safetensors.torch import load_model
 
 from walkbaby.scene.pick_cube import CUBE_COLORS
 from walkbaby.tasks.pick_cube import PickCubeEnv
@@ -22,6 +23,7 @@ from walkbaby.tasks.pick_cube import PickCubeEnv
 BUFFER_CAPACITY = 10_000
 BATCH_SIZE = 64
 STEP_DISCOUNT = 0.999
+HORIZON = 5  # 25 Hz 控制，每秒推理 5 次。
 
 PRIVILEGED_CRITIC = True
 
@@ -98,7 +100,7 @@ def with_privileged(state: dict[str, torch.Tensor], critic_state: np.ndarray, de
     return {**state, PRIVILEGED: value}
 
 
-def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
+def train(steps: int, device: str, out: Path, seed: int, pretrained: Path | None = None) -> GaussianActorPolicy:
     """训练单一策略完成整个拾取任务。"""
     if steps <= 0:
         raise ValueError("steps 必须大于 0")
@@ -106,12 +108,12 @@ def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
     np.random.seed(seed)
     out.mkdir(parents=True, exist_ok=True)
     with PickCubeEnv(height=96, width=128) as env, (out / "progress.csv").open("w", newline="") as log:
-        policy = _train(env, steps, device, seed, log)
+        policy = _train(env, steps, device, seed, log, pretrained)
     policy.save_pretrained(out)
     return policy
 
 
-def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) -> GaussianActorPolicy:
+def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO, pretrained: Path | None = None) -> GaussianActorPolicy:
     def observe(obs):
         state = to_tensors(obs, env.render(), env.target_color, device)
         if not PRIVILEGED_CRITIC:
@@ -123,10 +125,10 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
     obs, _ = env.reset(seed=seed)
     state = observe(obs)
     shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
-    # SAC 将一秒内的整段动作视为一个扁平向量。
-    horizon = env.control_hz
     action_dim = env.action_space.shape[0]
-    policy = build_policy(shape, horizon * action_dim, device)
+    policy = build_policy(shape, HORIZON * action_dim, device)
+    if pretrained is not None:
+        load_model(policy, str(pretrained / "model.safetensors"))
     if PRIVILEGED_CRITIC:
         # critic 的编码器接上特权观测。必须在 SACAlgorithm 之前换：它建 critic 的头时按编码器
         # 的输出维度定输入维度。
@@ -135,9 +137,9 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
         )
     policy.to(device).train()
     config = SACAlgorithmConfig.from_policy_config(policy.config)
-    config.discount = STEP_DISCOUNT ** horizon
+    config.discount = STEP_DISCOUNT ** HORIZON
     # SAC 对整段动作的对数概率求和，按轨迹长度缩放初始熵权重。
-    config.temperature_init /= horizon
+    config.temperature_init /= HORIZON
     algorithm = SACAlgorithm(policy=policy, config=config)
     algorithm.make_optimizers_and_scheduler()
     buffer = ReplayBuffer(capacity=min(steps, BUFFER_CAPACITY), device=device, state_keys=list(shape))
@@ -148,7 +150,7 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
     step = 0
     while step < steps:
         trajectory = policy.select_action(state)
-        actions = trajectory[0].reshape(horizon, action_dim).cpu().numpy()
+        actions = trajectory[0].reshape(HORIZON, action_dim).cpu().numpy()
         chunk_reward = 0.0
         for i, action in enumerate(actions):
             obs, reward, terminated, truncated, _ = env.step(action)
@@ -163,8 +165,8 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
             if terminated or truncated or step == steps:
                 break
 
-        # 训练步数耗尽时，未执行完整且未结束回合的轨迹没有对应的一秒后状态。
-        if not (terminated or truncated) and i + 1 < horizon:
+        # 训练步数耗尽时，跳过未执行完整且未结束回合的轨迹。
+        if not (terminated or truncated) and i + 1 < HORIZON:
             break
         next_state = observe(obs)
         buffer.add(
@@ -194,6 +196,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("logs"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--pretrained", type=Path, help="用行为克隆模型初始化策略")
     args = parser.parse_args()
     train(**vars(args))
 
