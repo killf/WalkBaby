@@ -15,7 +15,6 @@ from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActo
 from lerobot.rl.algorithms.sac import SACAlgorithm
 from lerobot.rl.algorithms.sac import SACAlgorithmConfig
 from lerobot.rl.buffer import ReplayBuffer
-from safetensors.torch import load_model
 
 from walkbaby.scene.pick_cube import CUBE_COLORS
 from walkbaby.tasks.pick_cube import PickCubeEnv
@@ -100,7 +99,7 @@ def with_privileged(state: dict[str, torch.Tensor], critic_state: np.ndarray, de
     return {**state, PRIVILEGED: value}
 
 
-def train(steps: int, device: str, out: Path, seed: int, pretrained: Path | None = None) -> GaussianActorPolicy:
+def train(steps: int, device: str, out: Path, seed: int) -> GaussianActorPolicy:
     """训练单一策略完成整个拾取任务。"""
     if steps <= 0:
         raise ValueError("steps 必须大于 0")
@@ -108,12 +107,12 @@ def train(steps: int, device: str, out: Path, seed: int, pretrained: Path | None
     np.random.seed(seed)
     out.mkdir(parents=True, exist_ok=True)
     with PickCubeEnv(height=96, width=128) as env, (out / "progress.csv").open("w", newline="") as log:
-        policy = _train(env, steps, device, seed, log, pretrained)
+        policy = _train(env, steps, device, seed, log)
     policy.save_pretrained(out)
     return policy
 
 
-def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO, pretrained: Path | None = None) -> GaussianActorPolicy:
+def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) -> GaussianActorPolicy:
     def observe(obs):
         state = to_tensors(obs, env.render(), env.target_color, device)
         if not PRIVILEGED_CRITIC:
@@ -127,8 +126,6 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO, pr
     shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
     action_dim = env.action_space.shape[0]
     policy = build_policy(shape, HORIZON * action_dim, device)
-    if pretrained is not None:
-        load_model(policy, str(pretrained / "model.safetensors"))
     if PRIVILEGED_CRITIC:
         # critic 的编码器接上特权观测。必须在 SACAlgorithm 之前换：它建 critic 的头时按编码器
         # 的输出维度定输入维度。
@@ -196,7 +193,6 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("logs"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--pretrained", type=Path, help="用行为克隆模型初始化策略")
     args = parser.parse_args()
     train(**vars(args))
 
