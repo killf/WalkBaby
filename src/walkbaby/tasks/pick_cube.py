@@ -111,11 +111,10 @@ class PickCubeEnv(gym.Env):
 
     def _layout(self, spec: mujoco.MjSpec):
         """把立方体和垃圾桶摆到工作台上。工作空间：x的范围0.15~0.32，y的范围-0.2~0.2"""
-        # 1. 每格 5 毫米，以肩部为圆心，用大臂和小臂的总长估算正前方 ±45° 的抓取范围
-        x, y = np.mgrid[150:321:5, -200:201:5] / 1000
-        dx = x - spec.body("shoulder").pos[0]
-        reach = np.linalg.norm(spec.body("lower_arm").pos) + np.linalg.norm(spec.body("wrist").pos)
-        mask = (np.hypot(dx, y) > reach) | (np.abs(y) > dx)
+        # 1. 按 5 毫米采样工作台，保留有抓取准备姿态的位置。
+        x, y = np.mgrid[150:321:5, -200:201:5]
+        mask = ~workspace_mask()[x, y + 450]
+        x, y = x / 1000, y / 1000
 
         # 2. 先摆垃圾桶，再摆立方体。按半对角线预留旋转空间
         edge = np.minimum.reduce([x - 0.15, 0.32 - x, 0.2 - np.abs(y)])
@@ -154,12 +153,15 @@ class PickCubeEnv(gym.Env):
         """"""
         return self.current_step >= self.max_steps
 
-    def _move_gripper(self, spec, opening, distance, clearance=0., target=None, pitch=1.4):
+    def _move_gripper(self, spec, opening, distance, clearance=0., target=None, pitch=None):
         # 1. 转向目标，设置夹爪俯角
         cube = self.d.joint(f"{self.target_color}_joint").qpos
         if target is None:
             target = cube[:3]
         x, y, _ = target - spec.body("shoulder").pos
+        # 远端减小俯角，避免腕关节超限。
+        if pitch is None:
+            pitch = 1.4 if np.hypot(x, y) <= 0.28 else (1.15 if clearance else 1.251)
         q = self.d.qpos[:6]
         q[:] = (-np.arctan2(y, x), -0.4, 0.5, pitch - 0.1, 0, opening)
 
@@ -205,7 +207,6 @@ class FindCubeTask(PickCubeEnv):
 
     _seen: NDArray[np.bool_]
     _state: int  # 0 搜索，1 目标可见，2 重新搜索，3 目标越界
-    _reach: float
     _best_approach: float
     _out_of_reach_penalty: float = -10.0
     _total_reward: float
@@ -213,7 +214,8 @@ class FindCubeTask(PickCubeEnv):
     def initialize(self, spec: mujoco.MjSpec, **kwargs):
         """以初始视野为探索起点。"""
         mujoco.mj_fwdPosition(self.m, self.d)
-        self._reach = np.linalg.norm(spec.body("lower_arm").pos) + np.linalg.norm(spec.body("wrist").pos)
+        x, y = np.rint(self._grid[:, :2] * 1000).astype(int).T
+        self._grid = self._grid[workspace_mask()[x, y + 450]]
         self._best_approach = 0.0
         self._seen, found = self._view()
         self._state = 1 if found else 0
@@ -270,9 +272,12 @@ class FindCubeTask(PickCubeEnv):
         if self._state == 3:
             return 0.0
 
-        # 与布局时的抓取范围一致，只检查目标中心。
-        x, y = (self.d.body(self.target_color).xpos - self.d.body("shoulder").xpos)[:2]
-        if np.hypot(x, y) > self._reach or abs(y) > x:
+        # 目标中心周围预留 2 毫米容差，避免边界抖动导致误罚。
+        x, y = np.rint(self.d.body(self.target_color).xpos[:2] * 1000).astype(int)
+        y += 450
+        mask = workspace_mask()
+        inside = 0 <= x < mask.shape[0] and 0 <= y < mask.shape[1]
+        if not inside or not mask[max(0, x - 2):x + 3, max(0, y - 2):y + 3].any():
             self._state = 3
             self._total_reward += self._out_of_reach_penalty
             return self._out_of_reach_penalty

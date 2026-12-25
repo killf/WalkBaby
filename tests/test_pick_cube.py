@@ -3,6 +3,7 @@ from itertools import combinations
 import mujoco
 import numpy as np
 
+from walkbaby.scene.pick_cube import workspace_mask
 from walkbaby.tasks.pick_cube import FindCubeTask, FindTrashTask, GraspCubeTask, PickCubeEnv, PlaceCubeTask
 
 
@@ -32,9 +33,8 @@ def test_layout():
         np.testing.assert_allclose(np.linalg.norm(positions[:, 3:], axis=1), 1)
         assert np.all(positions[:, 4:6] == 0)
         xy = positions[:, :2]
-        dx = xy[:, 0] - spec.body("shoulder").pos[0]
-        assert np.all(np.abs(xy[:, 1]) <= dx)
-        assert np.all(np.hypot(dx, xy[:, 1]) <= 0.252)
+        x, y = np.rint(xy * 1000).astype(int).T
+        assert workspace_mask()[x, y + 450].all()
         np.testing.assert_allclose(positions[:, 2], [0, 0.01, 0.01, 0.01, 0.01])
         assert np.all(xy - radii[:, None] >= [0.15, -0.2])
         assert np.all(xy + radii[:, None] <= [0.32, 0.2])
@@ -133,13 +133,13 @@ def test_find_cube_reward_and_termination(monkeypatch):
         assert terminated == (distance == 0.03 and yaw == 0)
         return reward
 
-    first = scan(0.03, -0.6)
+    first = scan(0.03, -0.4)
     assert 0 < first <= 0.2
-    assert scan(0.03, -0.6) == 0
+    assert scan(0.03, -0.4) == 0
     wider = scan(0.03, 0.4)
     assert wider > 0
     assert env._total_reward == 0.2 * env._seen.mean()
-    assert scan(0.03, -0.6) == 0
+    assert scan(0.03, -0.4) == 0
     assert env._state == 0
 
     far = scan(0.14)
@@ -156,10 +156,10 @@ def test_find_cube_reward_and_termination(monkeypatch):
     env.reset(seed=4)
     assert env._state == 0
     assert env._total_reward == 0
-    assert scan(0.03, -0.6) == first
+    assert scan(0.03, -0.4) == first
 
     # 目标中心移出画面，仍能看到立方体的一部分。
-    assert scan(0.08, 0.25) > 0
+    assert scan(0.08, -0.4) > 0
     assert env._state == 1
 
 
@@ -288,7 +288,7 @@ def test_find_cube_search_again(monkeypatch):
 def test_find_cube_out_of_reach(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
     env = FindCubeTask(target_color="red")
-    for x, y in [(0.35, 0), (0.17, 0.16), (0.17, -0.16)]:
+    for x, y in [(0.39, 0), (0.3, 0.25), (0.3, -0.25), (-0.1, 0), (0.2, -0.5)]:
         env.reset(seed=4)
         other = next(name for name in env.cubes if name != env.target_color)
         env.d.joint(f"{other}_joint").qpos[:2] = [0.4, 0]
@@ -303,3 +303,47 @@ def test_find_cube_out_of_reach(monkeypatch):
         assert terminated and not truncated
         assert reward == -10.0 and env._total_reward == previous + reward
         assert env.reward() == 0
+
+
+def test_workspace_mask(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    mask = workspace_mask()
+    assert mask.shape == (451, 901) and mask.dtype == np.bool_
+    assert not mask.flags.writeable
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    x, y = np.rint(env._grid[:, :2] * 1000).astype(int).T
+    assert mask[x, y + 450].all()
+
+    # 原扇形边界之外的可达点不应受到惩罚。
+    target = env.d.joint("red_cube_joint").qpos
+    edge = np.flatnonzero(mask[:, 450])[-1]
+    for x, y in [(305, 0), (165, 180), (165, -180), (350, 0), (edge + 2, 0)]:
+        target[:2] = x / 1000, y / 1000
+        mujoco.mj_fwdPosition(env.m, env.d)
+        assert env.reward() >= 0 and not env.is_terminal()
+    target[0] = (edge + 3) / 1000
+    mujoco.mj_fwdPosition(env.m, env.d)
+    assert env.reward() == -10 and env.is_terminal()
+
+
+def test_distant_cube_pose(monkeypatch):
+    monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
+    env = FindCubeTask(target_color="red")
+    env.reset(seed=4)
+    low, high = env.m.jnt_range[:6].T
+    for y in [-0.18, 0.18]:
+        target = env.d.joint("red_cube_joint").qpos
+        target[:3] = [0.305, y, 0.01]
+        GraspCubeTask.initialize(env, env.spec)
+        mujoco.mj_forward(env.m, env.d)
+        assert np.all((low <= env.d.ctrl) & (env.d.ctrl <= high))
+        env.reward()
+        assert env._state == 1 and env.is_terminal()
+
+        FindTrashTask.initialize(env, env.spec)
+        mujoco.mj_forward(env.m, env.d)
+        assert np.all((low <= env.d.ctrl) & (env.d.ctrl <= high))
+        cube = env.d.geom("red_cube_geom")
+        bottom = cube.xpos[2] - np.abs(cube.xmat[6:]) @ env.m.geom(cube.id).size
+        np.testing.assert_allclose(bottom, 0.06, atol=1e-6)
