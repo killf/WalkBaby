@@ -6,12 +6,12 @@ import cv2
 from walkbaby.tasks.pick_cube import *
 
 
-def main(task_cls):
+def main(task_cls, seed=42):
     # Initialize the environment
     env = task_cls()
 
     # Reset the environment to generate the first observation
-    env.reset(seed=42)
+    env.reset(seed=seed)
 
     # Define free camera
     cam = mujoco.MjvCamera()
@@ -42,7 +42,8 @@ def main(task_cls):
 
 if __name__ == "__main__":
     tasks = {"find_cube": FindCubeTask, "grasp_cube": GraspCubeTask, "find_trash": FindTrashTask, "place_cube": PlaceCubeTask}
-    parser = argparse.ArgumentParser(description="录制指定子任务的腕部视角和自由相机环绕视频")
+    parser = argparse.ArgumentParser()
     parser.add_argument("task", choices=tasks, nargs="?", default="find_cube", help="子任务名称，默认 find_cube")
+    parser.add_argument("--seed", type=int, default=42, help="场景随机种子，默认 42")
     args = parser.parse_args()
-    main(tasks[args.task])
+    main(tasks[args.task], seed=args.seed)
