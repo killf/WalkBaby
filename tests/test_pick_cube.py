@@ -178,7 +178,7 @@ def test_pick_cube_out_of_reach():
         _, reward, terminated, truncated, _ = env.step(np.zeros(6))
         assert terminated and not truncated
         assert env.task_reward.end_reason == "cube_out_of_reach"
-        assert reward == -10.0 and env.task_reward.total_reward == previous + reward
+        assert reward == -3.0 and env.task_reward.total_reward == previous + reward
         assert env.reward() == 0
     env.reset(seed=4)
     assert env.task_reward.total_reward == 0 and not env.is_terminal()
@@ -206,7 +206,7 @@ def test_workspace_mask():
         assert env.reward() >= 0 and not env.is_terminal()
     target[0] = (edge + 3) / 1000
     mujoco.mj_fwdPosition(env.m, env.d)
-    assert env.reward() == -10 and env.is_terminal()
+    assert env.reward() == -3 and env.is_terminal()
 
 
 def test_open_and_close_guidance():
@@ -310,7 +310,7 @@ def test_unreachable_stack():
     for name, z in [(other, 0.01), (env.target_color, 0.03)]:
         env.d.joint(f"{name}_joint").qpos[:] = [0.5, 0, z, 1, 0, 0, 0]
     _, reward, done, _, _ = env.step(np.zeros(6))
-    assert done and reward == -10 and env.reward() == 0
+    assert done and reward == -3 and env.reward() == 0
 
 
 def test_lowering_and_slip():
@@ -450,7 +450,7 @@ def test_airborne_cube_outside_mask():
     env.d.joint(f"{env.target_color}_joint").qvel[2] = 0
     cube[2] = 0.0099
     mujoco.mj_forward(env.m, env.d)
-    assert env.reward() == -10 and env.is_terminal()
+    assert env.reward() == -3 and env.is_terminal()
     assert env.reward() == 0
 
 
@@ -463,7 +463,7 @@ def test_trash_out_of_reach():
     assert env.reward() == 0 and not env.is_terminal()
     trash[2] = 0
     mujoco.mj_forward(env.m, env.d)
-    assert env.reward() == -10 and env.is_terminal()
+    assert env.reward() == -3 and env.is_terminal()
     assert env.task_reward.end_reason == "trash_out_of_reach"
     assert env.reward() == 0
 
@@ -525,7 +525,7 @@ def test_place_cube_tilt(monkeypatch):
     for _ in range(4):
         assert not env.step(action)[2]
     _, reward, done, _, _ = env.step(action)
-    assert done and reward == -10
+    assert done and reward == -3
     assert env.reward() == 0
 
 
@@ -547,9 +547,9 @@ def test_trash_overturned(angle, height):
         assert not env.step(action)[2]
     previous = env.task_reward.total_reward
     _, reward, done, truncated, _ = env.step(action)
-    assert done and not truncated and reward == pytest.approx(-10)
+    assert done and not truncated and reward == pytest.approx(-3)
     assert env.task_reward.end_reason == "trash_tipped"
-    assert env.task_reward.total_reward == pytest.approx(previous - 10)
+    assert env.task_reward.total_reward == pytest.approx(previous - 3)
     assert env.reward() == 0
 
 

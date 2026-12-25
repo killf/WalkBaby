@@ -21,6 +21,7 @@ from walkbaby.tasks.pick_cube import PickCubeEnv
 
 BUFFER_CAPACITY = 10_000
 BATCH_SIZE = 64
+STEP_DISCOUNT = 0.999
 
 PRIVILEGED_CRITIC = True
 
@@ -122,7 +123,10 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
     obs, _ = env.reset(seed=seed)
     state = observe(obs)
     shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
-    policy = build_policy(shape, env.action_space.shape[0], device)
+    # SAC 将一秒内的整段动作视为一个扁平向量。
+    horizon = env.control_hz
+    action_dim = env.action_space.shape[0]
+    policy = build_policy(shape, horizon * action_dim, device)
     if PRIVILEGED_CRITIC:
         # critic 的编码器接上特权观测。必须在 SACAlgorithm 之前换：它建 critic 的头时按编码器
         # 的输出维度定输入维度。
@@ -131,7 +135,9 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
         )
     policy.to(device).train()
     config = SACAlgorithmConfig.from_policy_config(policy.config)
-    config.discount = 0.999
+    config.discount = STEP_DISCOUNT ** horizon
+    # SAC 对整段动作的对数概率求和，按轨迹长度缩放初始熵权重。
+    config.temperature_init /= horizon
     algorithm = SACAlgorithm(policy=policy, config=config)
     algorithm.make_optimizers_and_scheduler()
     buffer = ReplayBuffer(capacity=min(steps, BUFFER_CAPACITY), device=device, state_keys=list(shape))
@@ -139,29 +145,40 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
     writer = csv.writer(log)
     writer.writerow(["step", "episode_id", "episode_step", "target", "reward", "total_reward", "terminated", "truncated", "end_reason"])
     episode_id = 1
-    for step in range(steps):
-        action = policy.select_action(state)[0].cpu().numpy()
-        next_obs, reward, terminated, truncated, _ = env.step(action)
-        next_state = observe(next_obs)
+    step = 0
+    while step < steps:
+        trajectory = policy.select_action(state)
+        actions = trajectory[0].reshape(horizon, action_dim).cpu().numpy()
+        chunk_reward = 0.0
+        for i, action in enumerate(actions):
+            obs, reward, terminated, truncated, _ = env.step(action)
+            step += 1
+            chunk_reward += STEP_DISCOUNT ** i * reward
+            if step % 100 == 0 or step == steps or terminated or truncated:
+                writer.writerow([
+                    step, episode_id, env.current_step, env.target_color, reward, env.task_reward.total_reward,
+                    terminated, truncated, env.task_reward.end_reason,
+                ])
+                log.flush()
+            if terminated or truncated or step == steps:
+                break
+
+        # 训练步数耗尽时，未执行完整且未结束回合的轨迹没有对应的一秒后状态。
+        if not (terminated or truncated) and i + 1 < horizon:
+            break
+        next_state = observe(obs)
         buffer.add(
             state=state,
-            action=torch.as_tensor(action, device=device).unsqueeze(0),
-            reward=reward,
+            action=trajectory,
+            reward=chunk_reward,
             next_state=next_state,
-            # 超时已经结算失败代价，不从下一回合估算未来收益。
             done=terminated or truncated,
             truncated=truncated,
         )
-        state = next_state
         if buffer.size >= BATCH_SIZE:
             algorithm.update(iter([buffer.sample(BATCH_SIZE)]))
-        if (step + 1) % 100 == 0 or step + 1 == steps or terminated or truncated:
-            writer.writerow([
-                step + 1, episode_id, env.current_step, env.target_color, reward, env.task_reward.total_reward,
-                terminated, truncated, env.task_reward.end_reason,
-            ])
-            log.flush()
-        if (terminated or truncated) and step + 1 < steps:
+        state = next_state
+        if (terminated or truncated) and step < steps:
             obs, _ = env.reset()
             episode_id += 1
             state = observe(obs)
@@ -173,7 +190,7 @@ def _train(env: PickCubeEnv, steps: int, device: str, seed: int, log: TextIO) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--steps", type=int, default=100_000)
+    parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--out", type=Path, default=Path("logs"))
     parser.add_argument("--seed", type=int, default=0, help="固定场景、初始权重和采样")
     parser.add_argument("--device", default="cuda")

@@ -155,7 +155,7 @@ class PickCubeReward:
     _inner_half_width: float
     _settle_steps: int = 5
     _tilt_steps: int = 5
-    _failure_penalty: float = -10.0
+    _failure_penalty: float = -3.0
     _timeout_penalty: float = -1.0
     _time_bonus: float = 2.0
     _bonus_seconds: float = 30.0
