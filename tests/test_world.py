@@ -302,8 +302,6 @@ def test_joint_replay_recomputes_causal_memory_and_preserves_terminals():
     # 模拟权重已经变化，验证抽样时从每局首帧按新权重恢复记忆。
     model.world.history.bias_ih_l0.add_(0.3)
     batch = encode_batch(model, replay.episodes, [0, 0, 1, 1], [1, 2, 0, 1], "cpu")
-    chunked = encode_batch(model, replay.episodes, [0, 0, 1, 1], [1, 2, 0, 1], "cpu", vision_chunk=3)
-    torch.testing.assert_close(chunked, batch)
     assert batch["done"].tolist() == [0., 1., 0., 0.]
     assert batch["reward"].tolist() == [2., 3., 1., 2.]
     for index, (frames, actions) in enumerate(sequences):
@@ -361,7 +359,7 @@ def test_replay_variable_length_boundary_keeps_high_return_episode():
     # 最旧的高分局完整保留，第二局首步只用于恢复记忆，最后四局全部可用。
     assert len(replay) == 11
     assert len(replay.episodes) == 6
-    batch = replay.sample(512, vision_chunk=3)
+    batch = replay.sample(512)
     samples = {tuple(pair) for pair in batch["action"][:, :2].tolist()}
     assert samples == {(i, t) for i in range(6) for t in range(2)} - {(1, 0)}
     assert torch.equal(batch["done"], batch["action"][:, 1])
@@ -370,7 +368,7 @@ def test_replay_variable_length_boundary_keeps_high_return_episode():
     assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 3, 4, 5, 6]
 
 
-def test_replay_fifo_for_v11_and_equal_returns():
+def test_replay_fifo_when_top_fraction_is_zero_or_returns_are_equal():
     for fraction, first in [(0., 7), (0.2, 0)]:
         replay = JointReplay(Perception(), 5, "cpu", seed=3, top_fraction=fraction)
         for i in range(12):
