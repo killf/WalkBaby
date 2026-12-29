@@ -58,7 +58,8 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, batch_size: int 
     if world_model is not None:
         policy.perception.load_state_dict(load_file(world_model), strict=True)
     optimizer = torch.optim.Adam(policy.actor.parameters(), lr=actor_lr)
-    replay = JointReplay(policy.perception, buffer_capacity, device, seed)
+    # 与奖励场的参考帧保持同一最近时间窗口。
+    replay = JointReplay(policy.perception, buffer_capacity, device, seed, top_fraction=0.0)
     # 只从真实轨迹更新动力学。每次更新后，重算场和后续采样所需的状态。
     scene_stream, duration_stream, reference_stream = np.random.SeedSequence(seed).spawn(3)
     scenes = np.random.default_rng(scene_stream)

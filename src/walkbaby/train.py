@@ -181,11 +181,13 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
         state = policy.prepare_observation(raw_state)
         capacity = min(steps, buffer_capacity)
         world_columns = []
+        replay_columns = []
         if joint_world:
             buffer = JointReplay(policy.perception, capacity, device, seed)
             world_columns = ["world_updates", "world_loss", "world_visual_mse", "world_joint_mse",
                              "world_repeat_visual_mse", "world_repeat_joint_mse", "world_spread_penalty",
                              "visual_std", "joint_std", "action_std"]
+            replay_columns = ["replay_episodes", "replay_max_return"]
         else:
             buffer = ReplayBuffer(capacity=capacity, device=device, storage_device="cpu",
                                   state_keys=list(state), image_augmentation_function=random_shift,
@@ -210,7 +212,8 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
                             image_augmentation=False, shared_task_encoder=False)
             if joint_world:
                 settings.update(world_lr=buffer.world_lr, encoder_lr=buffer.encoder_lr,
-                                world_updates_per_episode=1, replay_group_size=buffer.group_size)
+                                world_updates_per_episode=1, replay_group_size=buffer.group_size,
+                                replay_top_fraction=buffer.top_fraction, replay_rank_by="total_reward")
         if schedule is not None:
             settings["curriculum"] = schedule.config()
             settings["rollout_distribution"] = "uniform_integer_per_stage"
@@ -240,7 +243,7 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
                          "seen", "end_visible", "min_mm", "end_mm", "lifted", "end_reason",
                          "buffer_size", "updates", "actor_loss", "critic_loss", "temperature", "wall_seconds",
                          "start_progress", "peak_progress", "positive_steps", "negative_steps", "episode_limit",
-                         "curriculum_stage", "phase", *world_columns])
+                         "curriculum_stage", "phase", *world_columns, *replay_columns])
         episode, updates = 1, 0
         mc_rewards = []
         episode_return = 0.0
@@ -297,6 +300,7 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
                     else:
                         loss = world_errors[0] + world_errors[1] + world_errors[4]
                         world_values = [buffer.updates, loss, *world_errors]
+                    world_values.extend([len(buffer.episodes), max(ep.total_reward for ep in buffer.episodes)])
                 writer.writerow([step, episode, env.current_step, scene_seed, replay, env.target_color, reward,
                                  episode_return, task.progress, task.abnormal_cost,
                                  task._last_seen is not None, task._last_seen == env.current_step,

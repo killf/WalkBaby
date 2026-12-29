@@ -1,6 +1,6 @@
 """按回合学习动力学；SAC 从原始轨迹按当前权重重算特征和记忆。"""
-from collections import deque
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -24,6 +24,10 @@ class Trajectory(Episode):
     rewards: torch.Tensor
     terminal: bool
 
+    @cached_property
+    def total_reward(self) -> float:
+        return self.rewards.sum().item()
+
 
 class JointReplay:
     """保留整局原始数据。只在回合边界改变编码器，同一局使用一致的记忆。"""
@@ -32,12 +36,16 @@ class JointReplay:
     world_lr = 1e-4
     group_size = 8
 
-    def __init__(self, model, capacity, device, seed):
+    def __init__(self, model, capacity, device, seed, *, top_fraction=0.2):
+        if capacity < 1 or not 0 <= top_fraction < 1:
+            raise ValueError("回放容量须为正，高回报轨迹占比须在 [0, 1) 内")
         self.model = model
         self.capacity = capacity
+        self.top_fraction = top_fraction
         self.device = device
         self.rng = np.random.default_rng(seed)
-        self.episodes = deque()
+        self.episodes: list[Trajectory] = []
+        self._boundary = 0
         self.size = 0
         self.pending = []
         self.updates = 0
@@ -50,6 +58,26 @@ class JointReplay:
 
     def __len__(self):
         return min(self.size, self.capacity)
+
+    def _store(self, episode: Trajectory):
+        """按时间排序。最近的轨迹保底，更早的轨迹按整局净回报竞争剩余名额。"""
+        self.episodes.append(episode)
+        self.size += len(episode.actions)
+        while self.size > self.capacity:
+            # 假设淘汰一局后还剩 n 局，末尾 n - k 局受保护，前 k + 1 局中淘汰一局。
+            # min 在同分时选最早的一局。每条轨迹只存一份。
+            n = len(self.episodes) - 1
+            k = int(n * self.top_fraction)
+            victim = min(range(k + 1), key=lambda i: self.episodes[i].total_reward)
+            length = len(self.episodes[victim].actions)
+            if self.size - length < self.capacity:
+                # 变长回合的边界可能落在池中间。保留其前缀以重建 GRU，仅采样有效后缀。
+                self._boundary = victim
+                break
+            self.episodes.pop(victim)
+            self.size -= length
+        if self.size <= self.capacity:
+            self._boundary = 0
 
     def append(self, raw, action, reward, next_raw, done, *, last=False, learn=True):
         self.pending.append((raw, action, reward))
@@ -68,11 +96,7 @@ class JointReplay:
         batch = [episode]
         if self.episodes:
             batch.append(self.episodes[self.rng.integers(len(self.episodes))])
-        self.episodes.append(episode)
-        self.size += len(actions)
-        # 最旧一局的前缀仅用于恢复记忆，不能把历史中间帧当作初始状态。
-        while self.size - len(self.episodes[0].actions) >= self.capacity:
-            self.size -= len(self.episodes.popleft().actions)
+        self._store(episode)
         if not learn:
             return None
         self.model.requires_grad_(True)
@@ -91,13 +115,13 @@ class JointReplay:
         # 每组先按有效步数选一局，再在局内均匀抽样。每条转移的边缘概率相同。
         lengths = np.array([len(ep.actions) for ep in self.episodes])
         skip = self.size - len(self)
-        lengths[0] -= skip
+        lengths[self._boundary] -= skip
         groups = (batch_size + self.group_size - 1) // self.group_size
         picks = self.rng.choice(len(lengths), size=groups, p=lengths / len(self))
         indices, rows = np.unique(picks, return_inverse=True)
         episodes = [self.episodes[i] for i in indices]
         rows = rows.repeat(self.group_size)[:batch_size]
-        steps = self.rng.integers(lengths[indices[rows]]) + (indices[rows] == 0) * skip
+        steps = self.rng.integers(lengths[indices[rows]]) + (indices[rows] == self._boundary) * skip
         return encode_batch(self.model, episodes, rows, steps, self.device, vision_chunk=vision_chunk)
 
 

@@ -1,4 +1,5 @@
 import csv
+import json
 
 import mujoco
 import numpy as np
@@ -265,6 +266,11 @@ def test_joint_training_and_reload(tmp_path, monkeypatch):
     policy = sac.train(12, "cpu", out, world_model=path, batch_size=4, max_steps=4, buffer_capacity=7)
     with (out / "progress.csv").open() as log:
         rows = list(csv.DictReader(log))
+    config = json.loads((out / "sac.json").read_text())
+    assert config["replay_top_fraction"] == 0.2
+    assert config["replay_rank_by"] == "total_reward"
+    assert [int(row["replay_episodes"]) for row in rows] == [1, 2, 2]
+    assert float(rows[-1]["replay_max_return"]) == max(float(row["total_reward"]) for row in rows[-2:])
     assert [int(row["world_updates"]) for row in rows] == [1, 2, 3]
     assert int(rows[-1]["updates"]) == 9
     assert np.isfinite([float(row["world_loss"]) for row in rows]).all()
@@ -312,3 +318,61 @@ def test_joint_replay_recomputes_causal_memory_and_preserves_terminals():
                 assert not v.requires_grad
     sample = replay.sample(128)
     assert not ((sample["action"] == sequences[0][1][0]).all(dim=1)).any()
+
+
+def _add_episode(replay, number, rewards, *, learn=False):
+    obs = {IMAGE: torch.zeros(1, 3, 96, 128), STATE: torch.zeros(1, 12), TASK: torch.zeros(1, 3)}
+    for t, reward in enumerate(rewards):
+        action = torch.zeros(1, 6)
+        action[0, :2] = torch.tensor([number, t])
+        replay.append(obs, action, reward, obs, t == len(rewards) - 1, learn=learn)
+
+
+def test_replay_preserves_highest_returns_and_recent_episodes(monkeypatch):
+    replay = JointReplay(Perception(), 20, "cpu", seed=3)
+    # 每局两步。第 1 局的单步奖励最高，但整局净回报为零。
+    rewards = [(4, -1), (8, -8), (0, 2), (2, 0)] + [(-1, 0)] * 8 + [(5, 0)]
+    for i, pair in enumerate(rewards):
+        _add_episode(replay, i, pair)
+    assert len(replay) == 20
+    # 最近八局包含第 12 局，另保留第 0 局以及同分中较新的第 3 局。
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 3, *range(5, 13)]
+    for i in range(13, 21):
+        _add_episode(replay, i, (-1, 0))
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 12, *range(13, 21)]
+
+    # 世界模型的历史采样也能选到超过最近窗口的高分回合。
+    seen = []
+    def record_batch(model, episodes, *args):
+        seen.append([int(ep.actions[0, 0]) for ep in episodes])
+        return [0.] * 8
+
+    monkeypatch.setattr("walkbaby.joint_world.world_epoch", record_batch)
+    for i in range(21, 61):
+        _add_episode(replay, i, (-1, 0), learn=True)
+    assert [pair[0] for pair in seen] == list(range(21, 61))
+    assert any(pair[1] == 0 for pair in seen)
+
+
+def test_replay_variable_length_boundary_keeps_high_return_episode():
+    replay = JointReplay(Perception(), 11, "cpu", seed=4)
+    for i in range(6):
+        _add_episode(replay, i, (3 if i == 0 else 0, 0))
+    # 最旧的高分局完整保留，第二局首步只用于恢复记忆，最后四局全部可用。
+    assert len(replay) == 11
+    assert len(replay.episodes) == 6
+    batch = replay.sample(512, vision_chunk=3)
+    samples = {tuple(pair) for pair in batch["action"][:, :2].tolist()}
+    assert samples == {(i, t) for i in range(6) for t in range(2)} - {(1, 0)}
+    assert torch.equal(batch["done"], batch["action"][:, 1])
+    _add_episode(replay, 6, (0, 0, 0))
+    assert len(replay) == 11
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 3, 4, 5, 6]
+
+
+def test_replay_fifo_for_v11_and_equal_returns():
+    for fraction, first in [(0., 7), (0.2, 0)]:
+        replay = JointReplay(Perception(), 5, "cpu", seed=3, top_fraction=fraction)
+        for i in range(12):
+            _add_episode(replay, i, (first if i == 0 else 0,))
+        assert [int(ep.actions[0, 0]) for ep in replay.episodes] == list(range(7, 12))
