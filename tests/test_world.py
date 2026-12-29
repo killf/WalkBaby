@@ -296,6 +296,8 @@ def test_joint_replay_recomputes_causal_memory_and_preserves_terminals():
     # 模拟权重已经变化，验证抽样时从每局首帧按新权重恢复记忆。
     model.world.history.bias_ih_l0.add_(0.3)
     batch = encode_batch(model, replay.episodes, [0, 0, 1, 1], [1, 2, 0, 1], "cpu")
+    chunked = encode_batch(model, replay.episodes, [0, 0, 1, 1], [1, 2, 0, 1], "cpu", vision_chunk=3)
+    torch.testing.assert_close(chunked, batch)
     assert batch["done"].tolist() == [0., 1., 0., 0.]
     assert batch["reward"].tolist() == [2., 3., 1., 2.]
     for index, (frames, actions) in enumerate(sequences):

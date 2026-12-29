@@ -87,7 +87,7 @@ class JointReplay:
             self.model.eval().requires_grad_(False)
 
     @torch.no_grad()
-    def sample(self, batch_size):
+    def sample(self, batch_size, *, vision_chunk=None):
         # 每组先按有效步数选一局，再在局内均匀抽样。每条转移的边缘概率相同。
         lengths = np.array([len(ep.actions) for ep in self.episodes])
         skip = self.size - len(self)
@@ -98,11 +98,11 @@ class JointReplay:
         episodes = [self.episodes[i] for i in indices]
         rows = rows.repeat(self.group_size)[:batch_size]
         steps = self.rng.integers(lengths[indices[rows]]) + (indices[rows] == 0) * skip
-        return encode_batch(self.model, episodes, rows, steps, self.device)
+        return encode_batch(self.model, episodes, rows, steps, self.device, vision_chunk=vision_chunk)
 
 
 @torch.no_grad()
-def encode_batch(model, episodes, rows, steps, device):
+def encode_batch(model, episodes, rows, steps, device, *, vision_chunk=None):
     """一次前向计算已选序列，当前与下一帧共用同一组权重，GRU 只读取过去。"""
     def pad(key):
         return pad_sequence([getattr(ep, key) for ep in episodes], batch_first=True).to(device)
@@ -111,7 +111,13 @@ def encode_batch(model, episodes, rows, steps, device):
     joints = model.joint(pad("joints"))
     actions = pad("actions")
     previous = F.pad(model.action(actions), (0, 0, 1, 0))
-    visual = model.vision(images.flatten(0, 1).float() / 255).unflatten(0, images.shape[:2])
+    frames = images.flatten(0, 1)
+    if vision_chunk is None:
+        features = model.vision(frames.float() / 255)
+    else:
+        # 限制并行训练的显存峰值。分块只用于逐帧 CNN，GRU 仍按完整轨迹计算。
+        features = torch.cat([model.vision(x.float() / 255) for x in frames.split(vision_chunk)])
+    visual = features.unflatten(0, images.shape[:2])
     memory = model.world.observe(visual, joints, previous)
     row = torch.as_tensor(rows, device=device)
     t = torch.as_tensor(steps, device=device)

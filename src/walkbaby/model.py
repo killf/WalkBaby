@@ -1,4 +1,4 @@
-"""SAC 使用的 ACT 视觉策略。"""
+"""ACT 视觉策略，支持 SAC 和仅通过世界模型优化的 V11。"""
 import copy
 import json
 from dataclasses import dataclass
@@ -19,6 +19,7 @@ from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActo
 from lerobot.utils.constants import OBS_ENV_STATE
 from lerobot.utils.constants import OBS_STATE
 from safetensors.torch import load_file
+from safetensors.torch import save_file
 from torch import nn
 from torch.distributions import Independent
 from torch.distributions import Normal
@@ -43,6 +44,14 @@ class ACTSACConfig(GaussianActorConfig):
     use_world_model: bool = False
     latent_inputs: bool = False
     shared_task_encoder: bool = False  # 仅为严格加载旧版共享存档保留。
+
+
+@dataclass(frozen=True)
+class FieldACTConfig:
+    device: str
+    latent_dim: int = 256
+    chunk_size = 1
+    use_world_model = True
 
 
 def projection(size, dim):
@@ -75,7 +84,7 @@ class WorldCriticEncoder(WorldTokens):
 class ACTActor(nn.Module):
     """根据腕部图像、关节状态和目标颜色预测动作分布。"""
 
-    def __init__(self, encoder: GaussianActorObservationEncoder | WorldTokens, config: ACTSACConfig, action_dim: int):
+    def __init__(self, encoder: GaussianActorObservationEncoder | WorldTokens, config: ACTSACConfig | FieldACTConfig, action_dim: int):
         super().__init__()
         if config.chunk_size <= 0 or action_dim % config.chunk_size:
             raise ValueError("动作维度必须是轨迹长度的整数倍")
@@ -98,7 +107,7 @@ class ACTActor(nn.Module):
         self.queries = nn.Embedding(config.chunk_size, dim)
         self.head = nn.Linear(dim, 2 * (action_dim // config.chunk_size))
 
-    def predict(self, obs, cache=None):
+    def predict(self, obs, cache=None, *, detach_visual=True):
         if isinstance(self.encoder, WorldTokens):
             context = self.encoder(obs)
             features = obs[VISUAL]
@@ -109,7 +118,7 @@ class ACTActor(nn.Module):
                     cache = self.encoder.get_cached_image_features(obs)
                 context = (self.encoder.state_encoder(obs[OBS_STATE]), self.encoder.env_encoder(obs[OBS_ENV_STATE]))
             features = cache[self.encoder.image_keys[0]]
-        image = self.image_proj(features.detach())
+        image = self.image_proj(features.detach() if detach_visual else features)
         pixels = image.flatten(2).permute(2, 0, 1)
         positions = self.image_pos(image).flatten(2).permute(2, 0, 1)
         tokens = torch.cat([torch.stack(context), pixels])
@@ -130,6 +139,12 @@ class ACTActor(nn.Module):
         distribution = TransformedDistribution(Independent(Normal(mean, std.flatten(1)), 1), [TanhTransform(cache_size=1)])
         actions = distribution.rsample()
         return actions, distribution.log_prob(actions), mean
+
+
+def _world_observation(perception, obs, previous, action):
+    memory = None if previous is None else previous[MEMORY]
+    visual, joint, current = perception.step(obs[IMAGE], obs[STATE], memory, action)
+    return {JOINT: joint, TASK: obs[TASK], VISUAL: visual, MEMORY: current}
 
 
 class ACTSACPolicy(GaussianActorPolicy):
@@ -158,9 +173,7 @@ class ACTSACPolicy(GaussianActorPolicy):
         """只在采样时调用。每局首帧不传历史，后续传入上一帧的记忆和动作。"""
         if not self.config.use_world_model:
             return obs
-        memory = None if previous is None else previous[MEMORY]
-        visual, joint, current = self.perception.step(obs[IMAGE], obs[STATE], memory, action)
-        return {JOINT: joint, TASK: obs[TASK], VISUAL: visual, MEMORY: current}
+        return _world_observation(self.perception, obs, previous, action)
 
     def _init_actor(self, continuous_action_dim):
         self.actor = ACTActor(self.encoder_actor, self.config, continuous_action_dim)
@@ -172,11 +185,55 @@ class ACTSACPolicy(GaussianActorPolicy):
         return mean.tanh()
 
 
-def load_policy(path: Path, device: str) -> ACTSACPolicy:
-    """严格加载本地 SAC 存档，支持单步及多步 ACT 策略。"""
-    kind = json.loads((path / "config.json").read_text())["type"]
+class FieldACTPolicy(nn.Module):
+    """V11 只持有 ACT 和感知模块。真实交互和预测轨迹使用相同的动作分布。"""
+
+    name = "walkbaby_act_field_v11"
+
+    def __init__(self, device: str, latent_dim: int = 256):
+        super().__init__()
+        self.config = FieldACTConfig(device, latent_dim)
+        self.perception = Perception().requires_grad_(False).eval()
+        self.actor = ACTActor(WorldTokens(latent_dim, JOINT_SIZE), self.config, 6)
+        self.to(device)
+
+    def prepare_observation(self, obs, previous=None, action=None):
+        return _world_observation(self.perception, obs, previous, action)
+
+    def sample_action(self, state):
+        mean, scale = self.actor.predict(state, detach_visual=False)
+        # 平滑限制采样标准差，保留最低探索噪声，不依赖熵温度优化器。
+        std = 0.1 + 0.9 * scale.sigmoid()
+        return (mean + std * torch.randn_like(mean)).tanh()[:, 0], mean[:, 0]
+
+    @torch.no_grad()
+    def select_action(self, state):
+        return self.sample_action(state)[0]
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch):
+        return self.actor.predict(batch)[0].tanh()
+
+    def save_pretrained(self, path: Path):
+        path.mkdir(parents=True, exist_ok=True)
+        save_file(self.state_dict(), path / "model.tmp")
+        (path / "model.tmp").replace(path / "model.safetensors")
+        config = dict(type=self.name, latent_dim=self.config.latent_dim, chunk_size=1)
+        (path / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+
+def load_policy(path: Path, device: str) -> ACTSACPolicy | FieldACTPolicy:
+    """按独立的存档类型严格加载 ACT 策略，可在同一批场景中比较。"""
+    config = json.loads((path / "config.json").read_text())
+    kind = config["type"]
+    if kind == FieldACTPolicy.name:
+        if config["chunk_size"] != 1:
+            raise ValueError("V11 只支持单步 ACT 策略")
+        policy = FieldACTPolicy(device, config["latent_dim"])
+        policy.load_state_dict(load_file(path / "model.safetensors"), strict=True)
+        return policy.eval()
     if kind != ACTSACPolicy.name:
-        raise ValueError(f"存档类型 {kind} 与 ACT SAC 不兼容")
+        raise ValueError(f"无法识别的 ACT 存档类型 {kind}")
     policy = ACTSACPolicy.from_pretrained(path, strict=True, local_files_only=True, cli_overrides=[f"--device={device}"])
     if policy.config.shared_task_encoder:
         # 旧存档只存了一份任务权重。加载后值保持相同，后续参数和优化器互不影响。

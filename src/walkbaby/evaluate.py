@@ -1,4 +1,4 @@
-"""在相同场景下评估 ACT + SAC 策略，按初始姿态、可见性和距离分组。"""
+"""在相同场景下评估 ACT 策略，按初始姿态、可见性和距离分组。"""
 import argparse
 import csv
 from pathlib import Path
