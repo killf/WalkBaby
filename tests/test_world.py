@@ -227,6 +227,35 @@ def test_world_pretrain_sac_reload_and_warmup(monkeypatch, tmp_path):
     assert all(torch.equal(original[k], v) for k, v in resumed.perception.state_dict().items())
 
 
+def test_packed_gru_save_and_reload(tmp_path):
+    shape = {IMAGE: (3, 96, 128), STATE: (12,), TASK: (3,)}
+    policy = build_policy(shape, 6, "cpu", joint_world=True)
+    gru = policy.perception.world.history
+    # CPU 上模拟 cuDNN 的连续参数存储，保存过程不能改变原来的参数布局。
+    packed = torch.nn.utils.parameters_to_vector(gru.parameters())
+    torch.nn.utils.vector_to_parameters(packed, gru.parameters())
+    policy.save_pretrained(tmp_path)
+    loaded = load_policy(tmp_path, "cpu")
+    for name, tensor in gru.named_parameters():
+        assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+        assert torch.equal(tensor, loaded.perception.world.history.get_parameter(name))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+def test_cuda_joint_checkpoints(tmp_path):
+    policy = sac.train(88, "cuda", tmp_path, curriculum=True, long_transport=True, joint_world=True, save_every=80)
+    with (tmp_path / "progress.csv").open() as log:
+        last = list(csv.DictReader(log))[-1]
+    assert int(last["world_updates"]) > 0 and int(last["updates"]) > 0
+    for path in (tmp_path / "checkpoints" / "80", tmp_path):
+        restored = load_policy(path, "cuda").eval()
+        assert (path / "critic.safetensors").is_file()
+        with PickCubeEnv(height=96, width=128, max_steps=3) as env:
+            assert evaluate_episode(env, restored, 1000, False, "cuda")["steps"] == 3
+    for key, tensor in policy.state_dict().items():
+        assert torch.equal(tensor, restored.get_parameter(key))
+
+
 def test_joint_training_and_reload(tmp_path, monkeypatch):
     monkeypatch.setattr(PickCubeEnv, "render", lambda env: np.full((96, 128, 3), env.current_step, np.uint8))
     path = tmp_path / "perception.safetensors"

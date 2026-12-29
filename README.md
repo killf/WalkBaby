@@ -10,7 +10,9 @@ export MUJOCO_GL=egl OMP_NUM_THREADS=2
 .venv/bin/python -m walkbaby.train --device cuda --curriculum --joint-world --save-every 20000 --out logs/sac-joint
 ```
 
-以上命令从零开始。也可以先用独立场景预训练，再从已有感知权重开始联合训练。
+以上命令从零开始。配合 `--curriculum` 可增加 `--long-transport`，将第四阶段每局时限从 25～125 步调整为 100～250 步（4～10 秒），前三阶段不变。使用 `--init-from` 继续课程时需保持该选项与原训练一致。
+
+也可以先用独立场景预训练，再从已有感知权重开始联合训练。
 
 ```bash
 .venv/bin/python -m walkbaby.pretrain_world --device cuda --episodes 128 --validation 16 --max-steps 50 --out logs/world

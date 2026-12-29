@@ -1,8 +1,9 @@
-import mujoco.viewer
-import mujoco
-import time
 import sys
+import time
+
 import cv2
+import mujoco
+import mujoco.viewer
 
 xml = """
 <mujoco>

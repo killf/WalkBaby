@@ -19,7 +19,6 @@ from safetensors.torch import save_file
 from walkbaby.critic_warmup import CriticWarmup
 from walkbaby.critic_warmup import WarmupConfig
 from walkbaby.critic_warmup import restore_copy
-from walkbaby.curriculum import STAGES
 from walkbaby.curriculum import Curriculum
 from walkbaby.joint_world import JointReplay
 from walkbaby.model import ACTSACPolicy
@@ -89,7 +88,7 @@ def previous_run(source: Path, schedule: Curriculum | None) -> tuple[int, float]
         if history.exists():
             # 最后一局也可能刚好晋级，此时 CSV 仍是旧阶段。
             schedule.stage = json.loads(history.read_text().splitlines()[-1])["next_stage"]
-        if not 1 <= schedule.stage <= len(STAGES):
+        if not 1 <= schedule.stage <= len(schedule.stages):
             raise ValueError("无效的课程阶段")
     temperature = float(last["temperature"])
     if not math.isfinite(temperature) or temperature <= 0:
@@ -102,18 +101,20 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
           reward_mode: str = "sparse", success_replay_rate: float = 0.2,
           success_pool: Path | None = None, curriculum: bool = False, init_from: Path | None = None,
           critic_warmup: bool = False, q1_checkpoint: Path | None = None,
-          world_model: Path | None = None, joint_world: bool | None = None) -> ACTSACPolicy:
+          world_model: Path | None = None, joint_world: bool | None = None, long_transport: bool = False) -> ACTSACPolicy:
     if world_model is not None and init_from is not None:
         raise ValueError("--init-from 使用存档内的感知权重，不能同时指定 --world-model")
     if q1_checkpoint is not None and not critic_warmup:
         raise ValueError("--q1-checkpoint 需要 --critic-warmup")
     if critic_warmup and init_from is None:
         raise ValueError("--critic-warmup 需要 --init-from 指定已训练策略")
-    schedule = Curriculum() if curriculum else None
+    if long_transport and not curriculum:
+        raise ValueError("--long-transport 需要 --curriculum")
+    schedule = Curriculum(long_transport=long_transport) if curriculum else None
     if schedule is not None:
         if min_steps is not None or max_steps is not None:
             raise ValueError("--curriculum 不能与 --min-steps 或 --max-steps 同时指定")
-        min_steps, max_steps = STAGES[0].min_steps, STAGES[-1].max_steps
+        min_steps, max_steps = schedule.stages[0].min_steps, schedule.stages[-1].max_steps
     # 兼容 V7 的固定窗口命令。单独指定 --max-steps 时沿用该长度。
     if min_steps is None:
         min_steps = DEFAULT_MIN_STEPS if max_steps is None else max_steps
@@ -352,6 +353,7 @@ def main():
     parser.add_argument("--q1-checkpoint", type=Path, help="从已通过 Q1 验证的复制点开始独立校准")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--curriculum", action="store_true", help="使用 V9 四阶段采样，达标后自动延长每局时限")
+    parser.add_argument("--long-transport", action="store_true", help="配合 --curriculum 将第四阶段延长到 100～250 步")
     parser.add_argument("--min-steps", type=int, help="随机窗口下限，默认 25 步")
     parser.add_argument("--max-steps", type=int, help="随机窗口上限，默认 125 步。单独指定此参数时使用固定窗口")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)

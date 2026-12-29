@@ -21,10 +21,40 @@ def test_observation_only_contains_joints():
     assert set(obs) == set(env.observation_space.spaces) == {"qpos", "qvel"}
     assert env.observation_space.contains(obs)
     assert obs["qpos"].shape == obs["qvel"].shape == (6,)
+    assert not np.shares_memory(obs["qpos"], env.d.qpos)
+    assert not np.shares_memory(obs["qvel"], env.d.qvel)
     obs, *_ = env.step(np.zeros(6))
     assert set(obs) == {"qpos", "qvel"}
     assert env.observation_space.contains(obs)
     assert env.target_color in env.cubes
+
+
+def test_renderer_reuses_context_with_current_scene(monkeypatch):
+    class Renderer:
+        def __init__(self, model, **kwargs):
+            self.scene = mujoco.MjvScene(model, maxgeom=1000)
+            self.closed = False
+
+        def render(self):
+            return {g.objid: g.pos.copy() for g in self.scene.geoms[:self.scene.ngeom]
+                    if g.objtype == mujoco.mjtObj.mjOBJ_GEOM}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(mujoco, "Renderer", Renderer)
+    with PickCubeEnv() as env:
+        env.reset(seed=3)
+        renderer = env.r
+        assert len(env.cubes) == 1
+        env.reset(seed=4)
+        assert env.r is renderer and len(env.cubes) == 4
+        positions = env.render()
+        for cube in env.cubes:
+            geom = env.d.geom(f"{cube}_geom")
+            np.testing.assert_allclose(positions[geom.id], geom.xpos, atol=1e-6)
+    assert renderer.closed
+    env.close()
 
 
 def test_layout():
@@ -525,8 +555,10 @@ def test_sparse_carry_requires_current_lift_and_visible_bin(monkeypatch):
     for _ in range(7):
         env.step(action)
     assert task.lifted and task.progress == 4
+    assert task._last_seen != env.current_step
     visible = True
     assert env.step(action)[1] == 1 and task.progress == 5
+    assert task._last_seen == env.current_step
     joint = env.d.joint(f"{env.target_color}_joint")
     joint.qpos[:3] = env.d.body("trash").xpos + [0, 0, task._rim_height + 0.06]
     env.d.qvel[:] = 0

@@ -1,6 +1,6 @@
-import numpy as np
-import mujoco
 import cv2
+import mujoco
+import numpy as np
 
 from walkbaby.tasks.pick_cube import PickCubeEnv
 

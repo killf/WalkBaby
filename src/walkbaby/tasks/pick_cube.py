@@ -20,7 +20,7 @@ class PickCubeEnv(gym.Env):
 
     m: mujoco.MjModel
     d: mujoco.MjData
-    r: mujoco.Renderer
+    r: mujoco.Renderer | None
     height: int
     width: int
     max_steps: int
@@ -41,6 +41,11 @@ class PickCubeEnv(gym.Env):
         self.cubes: list[str] = []
         self.max_steps = max_steps
         self.current_step = 0
+        self.r = None
+        self._camera = mujoco.MjvCamera()
+        self._camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+        self._camera.fixedcamid = so101.CAMERA_WRIST_ID
+        self._scene_option = mujoco.MjvOption()
 
         self.spec: mujoco.MjSpec = mujoco.MjSpec.from_file(str(SCENE_XML), {})
         self.action_space = gym.spaces.Box(-1, 1, (6,))
@@ -81,7 +86,8 @@ class PickCubeEnv(gym.Env):
         self.target_color = self.rng.choice(self.cubes)
         self.current_step = 0
         self.initialize(spec=spec)
-        self.r = mujoco.Renderer(self.m, height=self.height, width=self.width)
+        if self.r is None:
+            self.r = mujoco.Renderer(self.m, height=self.height, width=self.width)
 
         return self._observe(), {}
 
@@ -99,12 +105,16 @@ class PickCubeEnv(gym.Env):
 
     def render(self) -> np.ndarray:
         """渲染并获取腕部相机所看到的画面，格式：rgb"""
-        self.r.update_scene(self.d, camera=so101.CAMERA_WRIST_ID)
+        # 各局共用同一套网格和纹理。重用渲染上下文，按本局模型更新场景几何。
+        if self.r is None:
+            raise RuntimeError("渲染前请先调用 reset()")
+        mujoco.mjv_updateScene(self.m, self.d, self._scene_option, None, self._camera,
+                               mujoco.mjtCatBit.mjCAT_ALL, self.r.scene)
         return self.r.render()
 
     def _observe(self):
         """获取每个关节的广义坐标和广义速度"""
-        return {"qpos": self.d.qpos[:6], "qvel": self.d.qvel[:6]}
+        return {"qpos": self.d.qpos[:6].copy(), "qvel": self.d.qvel[:6].copy()}
 
     def _layout(self, spec: mujoco.MjSpec):
         """把立方体和垃圾桶摆到工作台上。工作空间：x的范围0.15~0.32，y的范围-0.2~0.2"""
@@ -133,8 +143,11 @@ class PickCubeEnv(gym.Env):
         return spec
 
     def close(self):
-        self.r.close()
-        del self.m, self.d, self.r
+        if self.r is not None:
+            self.r.close()
+            self.r = None
+        if hasattr(self, "d"):
+            del self.m, self.d
 
     def initialize(self, spec: mujoco.MjSpec, **kwargs) -> None:
         mujoco.mj_forward(self.m, self.d)
@@ -230,6 +243,11 @@ class PickCubeReward:
     def _score(self) -> float:
         env = self.env
         cube = env.d.geom(f"{env.target_color}_geom")
+        # 可见性是独立的观测指标，夹持、释放和终止帧也需要更新。
+        corners = (self._corners * env.m.geom_size[cube.id]) @ cube.xmat.reshape(3, 3).T
+        target = self._view(np.vstack((cube.xpos, cube.xpos + corners)), cube.id)
+        if target[0] or target[1:].sum() >= 2:
+            self._last_seen = env.current_step
         fixed = env.d.geom("fixed_jaw_sph_tip1").xpos
         moving = env.d.geom("moving_jaw_sph_tip1").xpos
         gap = np.linalg.norm(moving - fixed)
@@ -346,12 +364,9 @@ class PickCubeReward:
         return visible
 
     def _search(self, cube, tip) -> float:
-        corners = (self._corners * self.env.m.geom_size[cube.id]) @ cube.xmat.reshape(3, 3).T
-        target = self._view(np.vstack((cube.xpos, cube.xpos + corners)), cube.id)
-        if not target[0] and target[1:].sum() < 2:
+        if self._last_seen != self.env.current_step:
             self.stage = "search_cube"
             return 0.0
-        self._last_seen = self.env.current_step
         near = np.linalg.norm(cube.xpos - tip) <= 0.04
         self.stage = "grasp" if near else "approach"
         return 2.0 if near else 1.0

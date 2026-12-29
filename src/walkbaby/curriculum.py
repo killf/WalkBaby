@@ -28,19 +28,19 @@ REQUIRED_BLOCKS = 2
 class Curriculum:
     """只在完整回合结束后更新。每组独立计数，复习场景不参与晋级。"""
 
-    def __init__(self):
+    def __init__(self, *, long_transport: bool = False):
+        self.stages = (*STAGES[:-1], Stage(4 * HZ, 10 * HZ, {})) if long_transport else STAGES
         self.stage = 1
         self.streak = 0
         self.counts = Counter()
 
     @property
     def current(self) -> Stage:
-        return STAGES[self.stage - 1]
+        return self.stages[self.stage - 1]
 
-    @staticmethod
-    def config() -> dict:
+    def config(self) -> dict:
         return dict(block_size=BLOCK_SIZE, required_blocks=REQUIRED_BLOCKS,
-                    stages=[asdict(stage) for stage in STAGES])
+                    stages=[asdict(stage) for stage in self.stages])
 
     def record(self, *, end_reason: str, replay: bool, seen: bool, end_progress: float,
                peak_progress: float, lifted: bool) -> dict | None:

@@ -42,6 +42,15 @@ class ActionEncoder(nn.Sequential):
         super().__init__(nn.Linear(6, 64), nn.SiLU(), nn.Linear(64, ACTION_SIZE), nn.LayerNorm(ACTION_SIZE))
 
 
+def _unpack_gru_weights(module, state_dict, prefix, local_metadata):
+    # cuDNN 会把 GRU 参数拼进同一块存储。仅为存档复制切片，保留训练时的布局。
+    for name, _ in module.named_parameters(recurse=False):
+        key = prefix + name
+        tensor = state_dict[key]
+        if tensor.nbytes != tensor.untyped_storage().nbytes():
+            state_dict[key] = tensor.clone()
+
+
 class WorldModel(nn.Module):
     """h[t] 只读到 t 的观测与 t-1 的动作。预测头另读 a[t]。"""
 
@@ -51,6 +60,7 @@ class WorldModel(nn.Module):
         inputs = MEMORY_SIZE + joint_size + action_size
         self.visual = nn.Sequential(nn.Linear(FEATURE_SIZE, MEMORY_SIZE), nn.LayerNorm(MEMORY_SIZE), nn.SiLU())
         self.history = nn.GRU(inputs, MEMORY_SIZE, batch_first=True)
+        self.history.register_state_dict_post_hook(_unpack_gru_weights)
         self.transition = nn.Sequential(nn.Linear(inputs, 128), nn.SiLU())
         self.context = nn.Linear(128, 8)
         self.visual_delta = nn.Sequential(

@@ -184,7 +184,8 @@ def test_success_pool_is_unique_and_can_disable_replay(tmp_path):
     assert restored.choose(99) == (7, True)
 
 
-def test_curriculum_changes_window_only_after_episode(renderer, monkeypatch, tmp_path):
+@pytest.mark.parametrize("long_transport, final_window", [(False, (25, 125)), (True, (100, 250))])
+def test_curriculum_changes_window_only_after_episode(renderer, monkeypatch, tmp_path, long_transport, final_window):
     with pytest.raises(ValueError, match="curriculum"):
         sac.train(100, "cpu", tmp_path, max_steps=25, curriculum=True)
 
@@ -203,8 +204,10 @@ def test_curriculum_changes_window_only_after_episode(renderer, monkeypatch, tmp
 
     monkeypatch.setattr(PickCubeEnv, "step", complete_skill)
     rng = np.random.default_rng(np.random.SeedSequence(0).spawn(2)[1])
-    limits = [int(rng.integers(lo, hi + 1)) for lo, hi in [(13, 25)] * 2 + [(25, 50)] * 2 + [(25, 75)] * 2 + [(25, 125)]]
-    sac.train(sum(limits[:-1]) + 1, "cpu", tmp_path, curriculum=True, batch_size=512)
+    limits = [int(rng.integers(lo, hi + 1)) for lo, hi in [(13, 25)] * 2 + [(25, 50)] * 2 + [(25, 75)] * 2 + [final_window]]
+    sac.train(sum(limits[:-1]) + 1, "cpu", tmp_path, curriculum=True, long_transport=long_transport, batch_size=512)
+    config = json.loads((tmp_path / "sac.json").read_text())
+    assert config["rollout_max_steps"] == final_window[1]
     with (tmp_path / "progress.csv").open() as log:
         rows = list(csv.DictReader(log))
     assert [int(row["episode_limit"]) for row in rows] == limits
