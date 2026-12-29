@@ -29,14 +29,9 @@ cuda = [
     "torch>=2.7.0",
     "torchvision>=0.22.0,<0.30.0",
 ]
-# Training with LeRobot's own RL stack: SAC, the Gaussian actor and the replay
-# buffer all come from there, so only the glue is ours.
+# LeRobot SAC imports the dataset API via its replay buffer.
 lerobot = [
-    # The `dataset` extra is not optional in practice: lerobot.rl imports
-    # LeRobotDataset to build the offline half of the replay buffer.
     "lerobot[dataset]==0.7.1",
-    # The CLIP text encoder that turns a sub-task instruction into the vector the
-    # policy is conditioned on.
     "transformers>=5.22.0,<5.23.0",
 ]
 # Exporting a trained policy to ONNX. Not needed for training; the deployment
