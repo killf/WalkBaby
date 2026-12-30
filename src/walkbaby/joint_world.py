@@ -28,6 +28,14 @@ class Trajectory(Episode):
     def total_reward(self) -> float:
         return self.rewards.sum().item()
 
+    @cached_property
+    def positive_reward(self) -> float:
+        return self.rewards.clamp_min(0).sum().item()
+
+    @cached_property
+    def negative_reward(self) -> float:
+        return self.rewards.clamp_max(0).sum().item()
+
 
 class JointReplay:
     """保留整局原始数据。只在回合边界改变编码器，同一局使用一致的记忆。"""
@@ -37,8 +45,8 @@ class JointReplay:
     group_size = 8
 
     def __init__(self, model, capacity, device, seed, *, top_fraction=0.2):
-        if capacity < 1 or not 0 <= top_fraction < 1:
-            raise ValueError("回放容量须为正，高回报轨迹占比须在 [0, 1) 内")
+        if capacity < 1 or not 0 <= top_fraction < 0.5:
+            raise ValueError("回放容量须为正，正负奖励各自的保留比例须在 [0, 0.5) 内")
         self.model = model
         self.capacity = capacity
         self.top_fraction = top_fraction
@@ -59,16 +67,29 @@ class JointReplay:
     def __len__(self):
         return min(self.size, self.capacity)
 
+    def _eviction_index(self) -> int:
+        """按淘汰一局后的条数分别分配正负奖励名额，其余名额保护最新轨迹。"""
+        k = int((len(self.episodes) - 1) * self.top_fraction)
+        if not k:
+            return 0
+        # 只在较早的 2k+1 局中淘汰一局。同分优先保留较新的轨迹。
+        older = self.episodes[:2 * k + 1]
+        positive = sorted((i for i, ep in enumerate(older) if ep.positive_reward > 0),
+                          key=lambda i: (-older[i].positive_reward, -i))
+        keep = set(positive[:k])
+        # 同时上榜只占正向名额，负向按累计值从最负开始递补。
+        negative = sorted((i for i, ep in enumerate(older) if i not in keep and ep.negative_reward < 0),
+                          key=lambda i: (older[i].negative_reward, -i))
+        keep.update(negative[:k])
+        # 某一方向样本不足时，空位留给较新的轨迹。
+        return next(i for i in range(len(older)) if i not in keep)
+
     def _store(self, episode: Trajectory):
-        """按时间排序。最近的轨迹保底，更早的轨迹按整局净回报竞争剩余名额。"""
+        """按时间保存轨迹，SAC 和世界模型共用同一份原始数据。"""
         self.episodes.append(episode)
         self.size += len(episode.actions)
         while self.size > self.capacity:
-            # 假设淘汰一局后还剩 n 局，末尾 n - k 局受保护，前 k + 1 局中淘汰一局。
-            # min 在同分时选最早的一局。每条轨迹只存一份。
-            n = len(self.episodes) - 1
-            k = int(n * self.top_fraction)
-            victim = min(range(k + 1), key=lambda i: self.episodes[i].total_reward)
+            victim = self._eviction_index()
             length = len(self.episodes[victim].actions)
             if self.size - length < self.capacity:
                 # 变长回合的边界可能落在池中间。保留其前缀以重建 GRU，仅采样有效后缀。

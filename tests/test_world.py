@@ -267,8 +267,12 @@ def test_joint_training_and_reload(tmp_path, monkeypatch):
     with (out / "progress.csv").open() as log:
         rows = list(csv.DictReader(log))
     config = json.loads((out / "sac.json").read_text())
-    assert config["replay_top_fraction"] == 0.2
-    assert config["replay_rank_by"] == "total_reward"
+    assert config["replay_positive_fraction"] == config["replay_negative_fraction"] == 0.2
+    assert config["replay_recent_fraction"] == 0.6
+    assert config["replay_rank_by"] == {"positive_reward": "desc", "negative_reward": "asc"}
+    for row in rows:
+        assert float(row["positive_reward"]) >= 0 >= float(row["negative_reward"])
+        assert float(row["positive_reward"]) + float(row["negative_reward"]) == float(row["total_reward"])
     assert [int(row["replay_episodes"]) for row in rows] == [1, 2, 2]
     assert float(rows[-1]["replay_max_return"]) == max(float(row["total_reward"]) for row in rows[-2:])
     assert [int(row["world_updates"]) for row in rows] == [1, 2, 3]
@@ -326,18 +330,24 @@ def _add_episode(replay, number, rewards, *, learn=False):
         replay.append(obs, action, reward, obs, t == len(rewards) - 1, learn=learn)
 
 
-def test_replay_preserves_highest_returns_and_recent_episodes(monkeypatch):
+def test_replay_preserves_both_reward_extremes_and_recent_episodes(monkeypatch):
     replay = JointReplay(Perception(), 20, "cpu", seed=3)
-    # 每局两步。第 1 局的单步奖励最高，但整局净回报为零。
-    rewards = [(4, -1), (8, -8), (0, 2), (2, 0)] + [(-1, 0)] * 8 + [(5, 0)]
+    rewards = [(4, -4), (8, -8), (-2, -4), (-5, 0), (6, 0), (6, 0), (1, -1)] + [(-1, 0)] * 5 + [(9, 0)]
     for i, pair in enumerate(rewards):
         _add_episode(replay, i, pair)
     assert len(replay) == 20
-    # 最近八局包含第 12 局，另保留第 0 局以及同分中较新的第 3 局。
-    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 3, *range(5, 13)]
+    # 第 1 局双榜第一但只占一个位置。正向保留 1、5，负向递补为 2、3，最近六局不参与排名。
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [1, 2, 3, 5, *range(7, 13)]
+    first = replay.episodes[0]
+    assert (first.positive_reward, first.negative_reward, first.total_reward) == (8, -8, 0)
+    assert replay.episodes[1].negative_reward == -6
     for i in range(13, 21):
         _add_episode(replay, i, (-1, 0))
-    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 12, *range(13, 21)]
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [1, 2, 3, 12, *range(15, 21)]
+    # 回放给 SAC 的仍是各步原始奖励，两个榜单的轨迹均可抽到。
+    batch = replay.sample(1024)
+    samples = {tuple(pair): r for pair, r in zip(batch["action"][:, :2].tolist(), batch["reward"].tolist(), strict=True)}
+    assert (samples[1, 0], samples[1, 1], samples[2, 0], samples[2, 1]) == (8, -8, -2, -4)
 
     # 世界模型的历史采样也能选到超过最近窗口的高分回合。
     seen = []
@@ -349,7 +359,28 @@ def test_replay_preserves_highest_returns_and_recent_episodes(monkeypatch):
     for i in range(21, 61):
         _add_episode(replay, i, (-1, 0), learn=True)
     assert [pair[0] for pair in seen] == list(range(21, 61))
-    assert any(pair[1] == 0 for pair in seen)
+    assert {1, 2} <= {pair[1] for pair in seen}
+
+
+def test_replay_signed_totals_and_missing_ranking():
+    replay = JointReplay(Perception(), 15, "cpu", seed=4)
+    # 正向按总量而非单步峰值或次数排序，负向同分保留较新的一局。
+    for i, rewards in enumerate([(1.5, 1, 0), (2, 0, 0), (0.5, 0.5, 0.5), (-3, 0, 0), (-1, -2, 0)]):
+        _add_episode(replay, i, rewards)
+    for i in range(5, 10):
+        _add_episode(replay, i, (0, 0, 0))
+    assert [int(ep.actions[0, 0]) for ep in replay.episodes] == [0, 4, 7, 8, 9]
+    assert replay.episodes[0].positive_reward == 2.5
+    negative_only = JointReplay(Perception(), 5, "cpu", seed=4)
+    for i in range(10):
+        _add_episode(negative_only, i, (-2 if i == 0 else -1,))
+    assert [int(ep.actions[0, 0]) for ep in negative_only.episodes] == [0, 6, 7, 8, 9]
+
+
+@pytest.mark.parametrize("fraction", [-0.1, 0.5, 0.8])
+def test_replay_reserves_space_for_recent_episodes(fraction):
+    with pytest.raises(ValueError):
+        JointReplay(Perception(), 5, "cpu", seed=3, top_fraction=fraction)
 
 
 def test_replay_variable_length_boundary_keeps_high_return_episode():
