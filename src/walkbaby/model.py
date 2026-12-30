@@ -18,7 +18,7 @@ from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActo
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorPolicy
 from lerobot.utils.constants import OBS_ENV_STATE
 from lerobot.utils.constants import OBS_STATE
-from safetensors.torch import load_file
+from safetensors import safe_open
 from torch import nn
 from torch.distributions import Independent
 from torch.distributions import Normal
@@ -26,6 +26,7 @@ from torch.distributions import TanhTransform
 from torch.distributions import TransformedDistribution
 
 from walkbaby.scene.pick_cube import CUBE_COLORS
+from walkbaby.tasks.pick_cube import DEFAULT_DELTA_RAD
 from walkbaby.world import CHANNELS
 from walkbaby.world import FEATURE_SIZE
 from walkbaby.world import JOINT
@@ -40,6 +41,7 @@ from walkbaby.world import Perception
 @dataclass
 class ACTSACConfig(GaussianActorConfig):
     chunk_size: int = 1
+    delta_rad: float | None = None  # 缺少此字段的旧存档输出绝对关节目标。
     use_world_model: bool = False
     latent_inputs: bool = False
     shared_task_encoder: bool = False  # 仅为严格加载旧版共享存档保留。
@@ -203,13 +205,25 @@ def to_tensors(obs: dict[str, np.ndarray], image: np.ndarray, target_color: str,
 
 
 def build_policy(shape: dict[str, tuple[int, ...]], action_dim: int, device: str, *, chunk_size: int = 1,
-                 world_model: Path | None = None, joint_world: bool = False) -> ACTSACPolicy:
+                 world_model: Path | None = None, joint_world: bool = False, delta_rad: float | None = None) -> ACTSACPolicy:
     uses_world = world_model is not None or joint_world
     if uses_world and (shape[IMAGE] != (3, 96, 128) or shape[STATE] != (12,) or action_dim != 6):
         raise ValueError("世界模型要求 96×128 RGB 图像、12 维关节状态和 6 维动作")
-    weights = load_file(world_model) if world_model is not None else None
+    weights = None
+    if world_model is not None:
+        # 动力学训练时使用的动作尺度随权重携带，单独复制文件也能恢复。
+        with safe_open(world_model, framework="pt", device="cpu") as f:
+            scale = (f.metadata() or {}).get("delta_rad")
+            saved_delta = float(scale) if scale is not None else None
+            if delta_rad is not None and delta_rad != saved_delta:
+                raise ValueError("--delta-rad 与预训练世界模型的动作尺度不匹配")
+            delta_rad = saved_delta
+            weights = {k: f.get_tensor(k) for k in f.keys()}
+    elif delta_rad is None:
+        delta_rad = DEFAULT_DELTA_RAD
     config = ACTSACConfig(
         chunk_size=chunk_size,
+        delta_rad=delta_rad,
         input_features={
             STATE: PolicyFeature(type=FeatureType.STATE, shape=shape[STATE]),
             IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=shape[IMAGE]),

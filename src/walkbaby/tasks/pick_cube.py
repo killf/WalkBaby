@@ -14,6 +14,8 @@ from walkbaby.scene.pick_cube import workspace_mask
 
 __all__ = ["PickCubeEnv"]
 
+DEFAULT_DELTA_RAD = 0.2
+
 
 class PickCubeEnv(gym.Env):
     """按目标颜色拾取立方体并投入垃圾桶。"""
@@ -29,7 +31,8 @@ class PickCubeEnv(gym.Env):
     target_color: str
     task_reward: "PickCubeReward"
 
-    def __init__(self, height=480, width=640, *, offsamples=None, max_steps=control_hz * 60, reward_mode="sparse"):
+    def __init__(self, height=480, width=640, *, offsamples=None, max_steps=control_hz * 60, reward_mode="sparse",
+                 delta_rad: float | None = None):
         if reward_mode != "sparse":
             raise ValueError("仅支持 sparse 里程碑奖励")
         if max_steps < 1:
@@ -40,6 +43,7 @@ class PickCubeEnv(gym.Env):
         self.width = width
         self.cubes: list[str] = []
         self.max_steps = max_steps
+        self.delta_rad = delta_rad
         self.current_step = 0
         self.r = None
         self._camera = mujoco.MjvCamera()
@@ -91,11 +95,26 @@ class PickCubeEnv(gym.Env):
 
         return self._observe(), {}
 
-    def step(self, action):
-        """将归一化动作映射为关节角度，按 25 Hz 推进仿真。"""
-        low, high = self.m.jnt_range[:6, 0], self.m.jnt_range[:6, 1]
+    @property
+    def delta_rad(self) -> float | None:
+        return self._delta_rad
 
-        self.d.ctrl[:] = (action + 1) * (high - low) / 2 + low
+    @delta_rad.setter
+    def delta_rad(self, value: float | None):
+        if value is not None and (not np.isfinite(value) or value <= 0):
+            raise ValueError("delta_rad 必须为有限正数")
+        self._delta_rad = value
+
+    def step(self, action):
+        """按 25 Hz 更新六个关节目标。旧策略和直接调用环境的脚本可沿用绝对控制。"""
+        low, high = self.m.jnt_range[:6, 0], self.m.jnt_range[:6, 1]
+        if self.delta_rad is None:
+            self.d.ctrl[:] = (action + 1) * (high - low) / 2 + low
+        else:
+            # 直接以限位后的目标为基准。重置和手动设置起始姿态时无需额外同步积分器。
+            delta = np.clip(action, -1.0, 1.0) * self.delta_rad
+            ctrl_low, ctrl_high = self.m.actuator_ctrlrange.T
+            self.d.ctrl[:] = np.clip(self.d.ctrl + delta, np.maximum(low, ctrl_low), np.minimum(high, ctrl_high))
         mujoco.mj_step(self.m, self.d, int(1 / self.m.opt.timestep / self.control_hz))
         mujoco.mj_fwdPosition(self.m, self.d)
 

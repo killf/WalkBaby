@@ -35,6 +35,7 @@ def motion_metrics(actions, positions, chunk_starts):
 
 @torch.no_grad()
 def evaluate_episode(env, policy, seed, overhead, device):
+    env.delta_rad = policy.config.delta_rad
     env.reset(seed=seed)
     if overhead:
         # 固定的俯视姿态，不根据目标位置调整。重新计算相机位置和初始奖励。
@@ -65,7 +66,7 @@ def evaluate_episode(env, policy, seed, overhead, device):
             if done or truncated:
                 break
     valid = task.end_reason in ("timeout", "success")
-    return dict(seed=seed, pose="overhead" if overhead else "default", target=env.target_color,
+    return dict(seed=seed, pose="overhead" if overhead else "default", target=env.target_color, delta_rad=env.delta_rad,
                 peak_progress=peak, end_progress=task.progress, total_reward=task.total_reward - initial_score,
                 reached_near=valid and peak >= 2, end_near=valid and task.progress >= 2, failed=not valid,
                 initial_visible=visible, initial_mm=initial, min_mm=closest,

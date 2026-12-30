@@ -15,6 +15,45 @@ def disable_renderer(monkeypatch):
     monkeypatch.setattr("mujoco.Renderer", lambda *args, **kwargs: None)
 
 
+def test_joint_deltas_accumulate_hold_and_reset():
+    with PickCubeEnv(delta_rad=0.1) as env:
+        env.reset(seed=4)
+        origin = np.array([0, -0.5, 0.2, 1.5, 0, 0.3])
+        env.d.qpos[:6] = env.d.ctrl[:] = origin
+        env.initialize(env.spec)
+        action = np.array([0.5, -1, 0, -0.2, 1, 0.25])
+        env.step(action)
+        env.step(action)
+        expected = origin + 0.2 * action
+        np.testing.assert_allclose(env.d.ctrl, expected)
+        env.step(np.zeros(6))
+        np.testing.assert_allclose(env.d.ctrl, expected)
+        env.reset(seed=4)
+        env.step(np.zeros(6))
+        np.testing.assert_allclose(env.d.ctrl, np.zeros(6))
+
+
+def test_joint_deltas_clip_and_reverse_without_windup():
+    with PickCubeEnv(delta_rad=0.1) as env:
+        env.reset(seed=3)
+        low = np.maximum(env.m.jnt_range[:6, 0], env.m.actuator_ctrlrange[:, 0])
+        high = np.minimum(env.m.jnt_range[:6, 1], env.m.actuator_ctrlrange[:, 1])
+        direction = np.array([1, -1, 1, -1, 1, -1])
+        limits = np.where(direction > 0, high, low)
+        env.d.ctrl[:] = limits - 0.02 * direction
+        env.step(direction)
+        env.step(direction)
+        np.testing.assert_allclose(env.d.ctrl, limits)
+        env.step(-2 * direction)
+        np.testing.assert_allclose(env.d.ctrl, limits - 0.1 * direction)
+
+
+@pytest.mark.parametrize("delta_rad", [0, -0.1, float("nan"), float("inf")])
+def test_invalid_delta_rad(delta_rad):
+    with pytest.raises(ValueError, match="delta_rad"):
+        PickCubeEnv(delta_rad=delta_rad)
+
+
 def test_observation_only_contains_joints():
     env = PickCubeEnv()
     obs, _ = env.reset(seed=4)

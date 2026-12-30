@@ -17,6 +17,7 @@ from torch.nn.utils.rnn import pad_sequence
 from walkbaby.model import STATE
 from walkbaby.model import load_policy
 from walkbaby.model import to_tensors
+from walkbaby.tasks.pick_cube import DEFAULT_DELTA_RAD
 from walkbaby.tasks.pick_cube import PickCubeEnv
 from walkbaby.world import Perception
 
@@ -137,7 +138,7 @@ def world_epoch(model, episodes, device, optimizer=None, target=None):
 
 def pretrain(out: Path, device="cpu", seed=4_000_000, episodes=128, validation=16,
              max_steps=50, world_epochs=30, policy_path: Path | None = None,
-             vision_from: Path | None = None):
+             vision_from: Path | None = None, delta_rad: float | None = None):
     if min(episodes, validation, max_steps, world_epochs) < 1:
         raise ValueError("训练和验证的回合数、步数、轮数必须为正")
     out.mkdir(parents=True, exist_ok=False)
@@ -145,14 +146,20 @@ def pretrain(out: Path, device="cpu", seed=4_000_000, episodes=128, validation=1
     policy = load_policy(policy_path, device).eval() if policy_path else None
     if policy and policy.config.chunk_size != 1:
         raise ValueError("采样策略必须是单步模型")
+    if policy is not None:
+        if delta_rad is not None and delta_rad != policy.config.delta_rad:
+            raise ValueError("--delta-rad 与采样策略的动作尺度不匹配")
+        delta_rad = policy.config.delta_rad
+    elif delta_rad is None:
+        delta_rad = DEFAULT_DELTA_RAD
     model = Perception().to(device)
     if vision_from is not None:
         model.vision.load_state_dict(load_file(vision_from), strict=True)
     target = TargetEncoders(model)
-    with PickCubeEnv(height=96, width=128, max_steps=max_steps) as env:
+    with PickCubeEnv(height=96, width=128, max_steps=max_steps, delta_rad=delta_rad) as env:
         data = [collect(env, seed + i, policy if i % 2 == 0 else None) for i in range(episodes + validation)]
     train, val = data[:episodes], data[episodes:]
-    config = dict(seed=seed, episodes=episodes, validation=validation, max_steps=max_steps, device=device,
+    config = dict(seed=seed, episodes=episodes, validation=validation, max_steps=max_steps, device=device, delta_rad=delta_rad,
                   world_epochs=world_epochs, objective="next_latent", encoder_lr=1e-4, world_lr=1e-3,
                   vision_from=str(vision_from) if vision_from is not None else None, policy=str(policy_path) if policy else None,
                   train_steps=sum(len(ep.actions) for ep in train), validation_steps=sum(len(ep.actions) for ep in val))
@@ -178,7 +185,10 @@ def pretrain(out: Path, device="cpu", seed=4_000_000, episodes=128, validation=1
             log.flush()
             if score < best:
                 best = score
-                save_file(model.state_dict(), out / "perception.tmp", metadata={"epoch": str(epoch)})
+                metadata = {"epoch": str(epoch)}
+                if delta_rad is not None:
+                    metadata["delta_rad"] = str(delta_rad)
+                save_file(model.state_dict(), out / "perception.tmp", metadata=metadata)
                 (out / "perception.tmp").replace(out / "perception.safetensors")
     model.load_state_dict(load_file(out / "perception.safetensors"))
     for name in ("vision", "joint", "action"):
@@ -193,6 +203,7 @@ def main():
     parser.add_argument("--episodes", type=int, default=128)
     parser.add_argument("--validation", type=int, default=16)
     parser.add_argument("--max-steps", type=int, default=50)
+    parser.add_argument("--delta-rad", type=float, help=f"每关节每步最大目标增量（弧度），默认 {DEFAULT_DELTA_RAD}，有策略时沿用策略配置")
     parser.add_argument("--world-epochs", type=int, default=30)
     parser.add_argument("--policy-path", type=Path, help="可选单步策略，隔局使用，其他局随机探索")
     parser.add_argument("--vision-from", type=Path, help="从 vision.safetensors 初始化视觉编码器并继续联合训练")

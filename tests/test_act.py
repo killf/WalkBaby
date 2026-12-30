@@ -33,7 +33,11 @@ def test_act_policy(tmp_path, chunk_size):
     config = json.loads((tmp_path / "config.json").read_text())
     assert config["type"] == "walkbaby_act_sac"
     saved = load_policy(tmp_path, "cpu")
+    assert saved.config.delta_rad == config["delta_rad"] == 0.2
     torch.testing.assert_close(saved.predict_action_chunk(obs), chunk)
+    del config["delta_rad"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert load_policy(tmp_path, "cpu").config.delta_rad is None
     config["type"] = "unknown"
     (tmp_path / "config.json").write_text(json.dumps(config))
     with pytest.raises(ValueError):

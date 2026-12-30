@@ -166,7 +166,7 @@ def test_world_pretrain_sac_reload_and_warmup(monkeypatch, tmp_path):
     monkeypatch.setattr(PickCubeEnv, "render", lambda env: np.full((96, 128, 3), env.current_step, np.uint8))
     monkeypatch.setattr(mujoco, "mj_step", lambda *args: None)
     data = tmp_path / "data"
-    pretrain(data, episodes=2, validation=1, max_steps=3, world_epochs=2)
+    pretrain(data, episodes=2, validation=1, max_steps=3, world_epochs=2, delta_rad=0.07)
     world = data / "perception.safetensors"
     original = load_file(world)
     for name in ("vision", "joint", "action"):
@@ -204,6 +204,9 @@ def test_world_pretrain_sac_reload_and_warmup(monkeypatch, tmp_path):
     monkeypatch.setattr(sac, "make_sac", check)
     out = tmp_path / "sac"
     policy = sac.train(9, "cpu", out, world_model=world, joint_world=False, batch_size=3, max_steps=4)
+    assert policy.config.delta_rad == 0.07
+    with pytest.raises(ValueError, match="delta-rad"):
+        sac.build_policy({IMAGE: (3, 96, 128), STATE: (12,), TASK: (3,)}, 6, "cpu", world_model=world, delta_rad=0.1)
     assert not policy.perception.training
     assert all(not p.requires_grad and p.grad is None for p in policy.perception.parameters())
     assert all(torch.equal(original[k], v) for k, v in policy.perception.state_dict().items())
@@ -225,6 +228,7 @@ def test_world_pretrain_sac_reload_and_warmup(monkeypatch, tmp_path):
         assert evaluate_episode(env, loaded, 111, False, "cpu")["steps"] == 3
     monkeypatch.setattr(sac, "WarmupConfig", lambda: WarmupConfig(episodes=1, q1_samples=3, epochs_per_round=1))
     resumed = sac.train(3, "cpu", tmp_path / "warmup", init_from=out, critic_warmup=True, max_steps=3, batch_size=3)
+    assert resumed.config.delta_rad == 0.07
     assert all(torch.equal(original[k], v) for k, v in resumed.perception.state_dict().items())
 
 
@@ -264,6 +268,7 @@ def test_joint_training_and_reload(tmp_path, monkeypatch):
     save_file(original, path)
     out = tmp_path / "joint"
     policy = sac.train(12, "cpu", out, world_model=path, batch_size=4, max_steps=4, buffer_capacity=7)
+    assert policy.config.delta_rad is None  # 无动作元数据的世界模型使用旧版绝对控制。
     with (out / "progress.csv").open() as log:
         rows = list(csv.DictReader(log))
     config = json.loads((out / "sac.json").read_text())

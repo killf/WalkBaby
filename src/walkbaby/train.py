@@ -27,6 +27,7 @@ from walkbaby.model import load_policy
 from walkbaby.rollout import SuccessPool
 from walkbaby.rollout import distance_mm
 from walkbaby.rollout import observe
+from walkbaby.tasks.pick_cube import DEFAULT_DELTA_RAD
 from walkbaby.tasks.pick_cube import PickCubeEnv
 
 BUFFER_CAPACITY = 10_000
@@ -101,7 +102,8 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
           reward_mode: str = "sparse", success_replay_rate: float = 0.2,
           success_pool: Path | None = None, curriculum: bool = False, init_from: Path | None = None,
           critic_warmup: bool = False, q1_checkpoint: Path | None = None,
-          world_model: Path | None = None, joint_world: bool | None = None, long_transport: bool = False) -> ACTSACPolicy:
+          world_model: Path | None = None, joint_world: bool | None = None, long_transport: bool = False,
+          delta_rad: float | None = None) -> ACTSACPolicy:
     if world_model is not None and init_from is not None:
         raise ValueError("--init-from 使用存档内的感知权重，不能同时指定 --world-model")
     if q1_checkpoint is not None and not critic_warmup:
@@ -138,6 +140,8 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
     if init_from is not None:
         initial_steps, temperature = previous_run(init_from, schedule)
         policy = load_policy(init_from, device)
+        if delta_rad is not None and delta_rad != policy.config.delta_rad:
+            raise ValueError("--delta-rad 与初始策略的动作尺度不匹配")
         if policy.config.chunk_size != HORIZON:
             raise ValueError("初始策略的动作预测长度不匹配")
         if success_pool is None:
@@ -162,7 +166,7 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
         shape = {key: tuple(value.shape[1:]) for key, value in state.items()}
         if init_from is None:
             policy = build_policy(shape, env.action_space.shape[0], device, chunk_size=HORIZON,
-                                  world_model=world_model, joint_world=bool(joint_world))
+                                  world_model=world_model, joint_world=bool(joint_world), delta_rad=delta_rad)
             algorithm = make_sac(policy)
         else:
             if ({k: tuple(v.shape) for k, v in policy.config.input_features.items()} != shape
@@ -172,6 +176,7 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
             if q1_checkpoint is not None:
                 initial_steps += restore_copy(algorithm, q1_checkpoint, init_from)
             save_weights(algorithm, out / "checkpoints" / "0")
+        env.delta_rad = policy.config.delta_rad
         if joint_world is None:
             joint_world = policy.config.latent_inputs
         if joint_world and not policy.config.latent_inputs:
@@ -194,7 +199,7 @@ def train(steps: int, device: str, out: Path, seed: int = 0, *, min_steps: int |
                                   use_drq=not policy.config.use_world_model)
         config = algorithm.config
         settings = dict(algorithm="sac", device=device, seed=seed, steps=steps, sampling_mode="initial_only",
-                        horizon=HORIZON, control_hz=env.control_hz, reward_mode=reward_mode,
+                        horizon=HORIZON, control_hz=env.control_hz, delta_rad=env.delta_rad, reward_mode=reward_mode,
                         rollout_distribution="fixed" if min_steps == max_steps else "uniform_integer",
                         rollout_min_steps=min_steps, rollout_max_steps=max_steps,
                         rollout_min_seconds=min_steps / env.control_hz, rollout_max_seconds=max_steps / env.control_hz,
@@ -353,6 +358,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--out", type=Path, default=Path("logs/sac"))
+    parser.add_argument("--delta-rad", type=float, help=f"每关节每步最大目标增量（弧度），从零训练默认 {DEFAULT_DELTA_RAD}，加载时沿用存档")
     parser.add_argument("--init-from", type=Path, help="从已完成训练目录加载策略、熵温度和成功池，--steps 为新增步数")
     parser.add_argument("--world-model", type=Path, help="加载预训练的 perception.safetensors，新版默认联合训练")
     parser.add_argument("--joint-world", action=argparse.BooleanOptionalAction, default=None,

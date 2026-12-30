@@ -43,7 +43,7 @@ def validation_data(sac, config, low, high):
     device = sac.policy.config.device
     rng = np.random.default_rng(config.first_seed)
     features, returns = [], []
-    with PickCubeEnv(height=96, width=128) as env:
+    with PickCubeEnv(height=96, width=128, delta_rad=sac.policy.config.delta_rad) as env:
         for seed in range(config.first_seed, config.first_seed + config.episodes):
             env.max_steps = int(rng.integers(low, high, endpoint=True))
             env.reset(seed=seed)
@@ -79,6 +79,8 @@ def restore_copy(sac: SACAlgorithm, checkpoint: Path, source: Path) -> int:
     records = [json.loads(line) for line in history.read_text().splitlines()]
     if not any(r["step"] == step and r["phase"] == "mc_q1" and r["ready"] for r in records):
         raise ValueError("指定的检查点没有通过 Q1 验证")
+    if json.loads((checkpoint / "config.json").read_text()).get("delta_rad") != sac.policy.config.delta_rad:
+        raise ValueError("复制点的动作尺度与初始策略不匹配")
     actor = _policy_weights(checkpoint)
     state = _policy_weights(source)
     if actor.keys() != state.keys() or any(not torch.equal(state[k], v) for k, v in actor.items()):

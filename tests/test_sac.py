@@ -148,6 +148,42 @@ def test_sac_optimizes_and_reloads_policy(renderer, monkeypatch, tmp_path):
     torch.testing.assert_close(chunk, policy.eval().predict_action_chunk(obs))
 
 
+def test_delta_commands_match_training_replay_and_evaluation(renderer, monkeypatch, tmp_path):
+    command = torch.tensor([[0.5, -0.25, 0.75, -1., 0., 1.]])
+    monkeypatch.setattr(ACTSACPolicy, "select_action", lambda self, state: command)
+    monkeypatch.setattr(ACTSACPolicy, "predict_action_chunk", lambda self, state: command[:, None])
+    controls, replayed = [], []
+    original_step, original_store = PickCubeEnv.step, sac.JointReplay._store
+
+    def step(env, action):
+        result = original_step(env, action)
+        controls.append(env.d.ctrl.copy())
+        return result
+
+    def store(buffer, episode):
+        replayed.append(episode.actions)
+        original_store(buffer, episode)
+
+    monkeypatch.setattr(PickCubeEnv, "step", step)
+    monkeypatch.setattr(sac.JointReplay, "_store", store)
+    sac.train(4, "cpu", tmp_path, max_steps=2, joint_world=True, delta_rad=0.08, save_every=2)
+    assert json.loads((tmp_path / "sac.json").read_text())["delta_rad"] == 0.08
+    expected = np.arange(1, 3)[:, None] * 0.08 * command.numpy()
+    np.testing.assert_allclose(controls, np.tile(expected, (2, 1)))
+    torch.testing.assert_close(torch.cat(replayed), command.repeat(4, 1))
+
+    policy = load_policy(tmp_path / "checkpoints/2", "cpu")
+    with PickCubeEnv(height=96, width=128, max_steps=2) as env:
+        evaluate_episode(env, policy, 17, True, "cpu")
+        np.testing.assert_allclose(controls[-2:], expected + [0, -0.5, 0.2, 1.5, 0, 0.3])
+        policy.config.delta_rad = None
+        evaluate_episode(env, policy, 17, False, "cpu")
+        low, high = env.m.jnt_range[:6].T
+        np.testing.assert_allclose(env.d.ctrl, (command[0].numpy() + 1) * (high - low) / 2 + low)
+    with pytest.raises(ValueError, match="delta-rad"):
+        sac.train(1, "cpu", tmp_path / "incompatible", init_from=tmp_path, delta_rad=0.05)
+
+
 def test_motion_metrics():
     values = motion_metrics([[0.], [0.5], [-0.5], [-0.5]], [[0.], [1.], [3.], [0.], [0.]], [True, False, True, False])
     assert values["within_pairs"] == 2 and values["between_pairs"] == 1

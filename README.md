@@ -12,6 +12,20 @@ export MUJOCO_GL=egl OMP_NUM_THREADS=2
 
 以上命令从零开始。配合 `--curriculum` 可增加 `--long-transport`，将第四阶段每局时限从 25～125 步调整为 100～250 步（4～10 秒），前三阶段不变。使用 `--init-from` 继续课程时需保持该选项与原训练一致。
 
+### 关节增量控制
+
+从零训练的 ACT 策略每步输出六个归一化增量，包含夹爪。控制频率仍为 25 Hz，默认每关节每步最大增量为 0.2 弧度（约 11.5°），可用 `--delta-rad` 指定有限正数。控制器以上一步目标角为基准，按关节和执行器的共同限位裁剪。
+
+```text
+target[t] = clip(target[t-1] + delta_rad * clip(action[t], -1, 1), lower, upper)
+```
+
+零动作保持目标角，实际关节仍可能继续向目标移动。到达限位后，反向指令立即改变目标。每局从该局初始控制目标开始。SAC、回放池和世界模型均使用策略发出的归一化动作。
+
+策略检查点的 `config.json`、训练的 `sac.json` 和评估 CSV 记录 `delta_rad`。世界模型预训练支持相同参数，尺度随 `perception.safetensors` 保存。加载策略或世界模型时沿用存档尺度，缺少该字段的旧存档继续按绝对角度控制。直接使用环境时请传入 `PickCubeEnv(delta_rad=policy.config.delta_rad)`，单独调用 `PickCubeEnv()` 仍兼容旧版绝对角度脚本。
+
+### 世界模型预训练与经验回放
+
 也可以先用独立场景预训练，再从已有感知权重开始联合训练。
 
 ```bash
